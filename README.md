@@ -1,6 +1,6 @@
-# DeepSeek Harness Mobile
+# DS-HET（DeepSeek Harness Embodied Terminal）
 
-**在 Android 手机上本地运行 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 的独立版应用**（无需电脑、无需远程服务器）。
+**在 Android 手机上本地运行 DeepSeek Harness 的独立版应用**（无需电脑、无需远程服务器）。
 
 [English](#english) | 中文
 
@@ -8,7 +8,7 @@
 
 ## 简介
 
-DeepSeek Harness Mobile 把 DeepSeek Harness 的完整 Web UI 搬进 Android 手机：
+DS-HET 把 DeepSeek Harness 的完整 Web UI 搬进 Android 手机：
 
 - 内置 **proot Ubuntu 容器** + Node.js 运行时，手机上直接跑 `dsh web`
 - 用 **WebView** 打开本机 `127.0.0.1` 的 DSH 界面
@@ -20,7 +20,7 @@ DeepSeek Harness Mobile 把 DeepSeek Harness 的完整 Web UI 搬进 Android 手
 - **WebView 自适应**：启动探测本机 WebView 能力，按档位（es2015/es2017）自动获取转译前端到外部存储并应用；内置 26 组 polyfill 运行时自愈
 - **不兼容反馈**：遇到无法识别的 WebView（如定制 ROM），设置内一键生成 GitHub Issue（预填包名/版本/错误），维护者统一适配
 
-> **v3.0-stable 变更**：移除不稳定的内置 GeckoView 引擎，改为 WebView 自适应路线；移除内置 ES2017 前端（按需下载/本机转译）；**移除 AI 识别接口与 DSH 自动更新**；新增「DSH 版本自选」与「UA 版本检测」。
+> **v3.0-stable 变更**：新增会话分享第三档「完全权限（远控）」与内置插件自动释放；移除不稳定的内置 GeckoView 引擎，改为 WebView 自适应路线；移除内置 ES2017 前端（按需下载/本机转译）；**移除 AI 识别接口与 DSH 自动更新**；新增「DSH 版本自选」与「UA 版本检测」。
 
 ## WebView 适配策略
 
@@ -61,6 +61,8 @@ DeepSeek Harness Mobile 把 DeepSeek Harness 的完整 Web UI 搬进 Android 手
 | 通知栏入口 | 运行中从通知栏打开设置 |
 | 前台服务 | 切后台保持运行 |
 | 文件上传 | WebView 文件选择器（系统文件选择器） |
+| **会话分享三档** | 仅可查看 / 工作区内修改 / **完全权限（远控）**——第三档把全部工具、文件、设备控制权交给观众，需双方可信 |
+| **插件自动释放** | 设置里「完全权限（远控）」开启时把内置插件释放到 `DEH/plugins/`，关闭即删除；DSH 启动自动加载 |
 | 崩溃日志 | `/storage/emulated/0/DEH/crash.log` |
 
 ## 架构
