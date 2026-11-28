@@ -8,14 +8,18 @@ import android.app.Service;
 import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 /** 前台服务：提升进程优先级，保证切到后台后 DSH 继续运行。 */
 public class DshService extends Service {
     private static final String CHANNEL = "dsh_running";
+    /** 长任务期间持锁，避免息屏/系统休眠把 DSH 进程挂起或杀掉。 */
+    private PowerManager.WakeLock wakeLock;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        acquireWakeLock();
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationChannel channel = new NotificationChannel(CHANNEL, "DeepSeek Harness", NotificationManager.IMPORTANCE_LOW);
             channel.setDescription("保持 DSH 在后台运行");
@@ -45,11 +49,47 @@ public class DshService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_STICKY;
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {
+        }
+        try {
+            stopForeground(true);
+        } catch (Throwable ignored) {
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // 用户从最近任务划掉 App 时：停服务，让进程能退出，避免 WebView 锁残留
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
     public IBinder onBind(Intent intent) {
         return null;
+    }
+
+    private void acquireWakeLock() {
+        try {
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DSH::runtime");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 }

@@ -19,6 +19,26 @@ public final class Prefs {
         sp(context).edit().putString("work_root", mode).apply();
     }
 
+    /** 允许局域网访问（LocalBridge 监听 0.0.0.0；默认关闭，只绑 127.0.0.1）。 */
+    public static boolean liveshare(Context context) {
+        return sp(context).getBoolean("liveshare_on", false);
+    }
+
+    public static void setLiveshare(Context context, boolean enabled) {
+        sp(context).edit().putBoolean("liveshare_on", enabled).commit();
+    }
+
+    public static boolean remoteTier(Context context) {
+        return sp(context).getBoolean("remote_tier_on", false);
+    }
+
+    public static void setRemoteTier(Context context, boolean enabled) {
+        // 必须同步落盘：写完后立刻重启，apply 的异步写入可能在进程被杀时丢失
+        sp(context).edit().putBoolean("remote_tier_on", enabled).commit();
+    }
+
+
+
     public static boolean deskView(Context context) {
         return sp(context).getBoolean("desk_view", false);
     }
@@ -51,6 +71,14 @@ public final class Prefs {
         editor.apply();
     }
 
+    public static boolean autoUpdate(Context context) {
+        return sp(context).getBoolean("auto_update", false);
+    }
+
+    public static void setAutoUpdate(Context context, boolean enabled) {
+        sp(context).edit().putBoolean("auto_update", enabled).apply();
+    }
+
     public static String shizukuToken(Context context) {
         return sp(context).getString("shizuku_token", "");
     }
@@ -59,11 +87,75 @@ public final class Prefs {
         sp(context).edit().putString("shizuku_token", token).apply();
     }
 
+    /** AI 接口类型：deepseek（官方）或 custom（第三方 OpenAI 兼容）。 */
+    public static String apiProvider(Context context) {
+        return sp(context).getString("api_provider", "deepseek");
+    }
+
+    public static void setApiProvider(Context context, String provider) {
+        sp(context).edit().putString("api_provider", provider == null ? "deepseek" : provider.trim()).apply();
+    }
+
+    /** 接口 Base URL（不含 /chat/completions），空则用官方默认。 */
+    public static String apiBase(Context context) {
+        return sp(context).getString("api_base", "");
+    }
+
+    public static void setApiBase(Context context, String base) {
+        sp(context).edit().putString("api_base", base == null ? "" : base.trim()).apply();
+    }
+
+    /** 模型名，空则用 deepseek-chat。 */
+    public static String apiModel(Context context) {
+        return sp(context).getString("api_model", "");
+    }
+
+    public static void setApiModel(Context context, String model) {
+        sp(context).edit().putString("api_model", model == null ? "" : model.trim()).apply();
+    }
+
+    public static String apiKey(Context context) {
+        return sp(context).getString("api_key", "");
+    }
+
+    public static void setApiKey(Context context, String key) {
+        sp(context).edit().putString("api_key", key == null ? "" : key.trim()).apply();
+    }
+
     public static void clear(Context context) {
         sp(context).edit().clear().apply();
     }
 
     private static SharedPreferences sp(Context context) {
         return context.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+    }
+
+    /** 通用字符串存取（兼容 ADB 协议类）。 */
+    public static String get(String key, String def) {
+        return sharedPrefs().getString(key, def);
+    }
+
+    public static void set(String key, String value) {
+        sharedPrefs().edit().putString(key, value).apply();
+    }
+
+    public static boolean getBool(String key, boolean def) {
+        return sharedPrefs().getBoolean(key, def);
+    }
+
+    public static void setBool(String key, boolean value) {
+        sharedPrefs().edit().putBoolean(key, value).apply();
+    }
+
+    public static int getInt(String key, int def) {
+        return sharedPrefs().getInt(key, def);
+    }
+
+    public static void setInt(String key, int value) {
+        sharedPrefs().edit().putInt(key, value).apply();
+    }
+
+    private static android.content.SharedPreferences sharedPrefs() {
+        return App.ctx().getSharedPreferences("dsh", android.content.Context.MODE_PRIVATE);
     }
 }

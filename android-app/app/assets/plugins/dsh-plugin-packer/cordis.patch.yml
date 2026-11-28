@@ -1,0 +1,4 @@
+# 挂载插件打包器
+- insert:
+    - id: plugin-packer
+      name: '@local/dsh-plugin-packer'

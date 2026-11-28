@@ -52,15 +52,73 @@ import java.io.FileOutputStream;
  */
 public class MainActivity extends Activity {
     private static final int REQUEST_FILE = 1001;
+    private static final String POLYFILL_JS =
+            "(function(){"
+            + "if(typeof Promise!=='undefined'&&!Promise.withResolvers){Promise.withResolvers=function(){var r,j;var p=new Promise(function(a,b){r=a;j=b;});return{promise:p,resolve:r,reject:j};};}"
+            + "if(!Array.prototype.at){Array.prototype.at=function(i){var n=this.length>>>0;var k=Math.trunc(i)||0;if(k<0)k+=n;return k<0||k>=n?undefined:this[k];};}"
+            + "if(!Object.hasOwn){Object.hasOwn=function(o,p){return Object.prototype.hasOwnProperty.call(o,p);};}"
+            + "if(!Object.fromEntries){Object.fromEntries=function(it){var o={};it.forEach(function(kv){o[kv[0]]=kv[1];});return o;};}"
+            + "if(!Array.prototype.flat){Array.prototype.flat=function(d){d=d===undefined?1:d;var out=[];for(var i=0;i<this.length;i++){if(Array.isArray(this[i])&&d>0){out=out.concat(this[i].flat(d-1));}else{out.push(this[i]);}}return out;};}"
+            + "if(!String.prototype.replaceAll){String.prototype.replaceAll=function(a,b){return this.split(a).join(b);};}"
+            + "if(typeof structuredClone!=='function'){structuredClone=function(v){return JSON.parse(JSON.stringify(v));};}"
+            + "if(typeof queueMicrotask!=='function'){queueMicrotask=function(f){Promise.resolve().then(f);};}"
+            + "})();";
+
 
     private Runtime runtime;
     private FrameLayout root;
     private LinearLayout setupView;
     private TextView statusText;
     private TextView workText;
+    private TextView kernelText;
     private TextView logText;
     private ScrollView logScroll;
     private WebView webView;
+
+    /** 当前 WebView 正在显示的 URL（供 /current 接口读取，控制端据此打开同一会话）。 */
+    public static volatile String currentWebUrl = null;
+
+    /** 实时读取 WebView 当前 URL（供 /current）。 */
+    /** 同步执行 JS（阻塞等待结果），用于导出 localStorage 等。 */
+    public static String evalJsSync(String js, long timeoutMs) {
+        MainActivity a = current;
+        if (a == null || a.webView == null) return null;
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        final String[] out = new String[]{null};
+        a.runOnUiThread(() -> {
+            try {
+                a.webView.evaluateJavascript(js, value -> {
+                    out[0] = value;
+                    latch.countDown();
+                });
+            } catch (Throwable t) {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+        return out[0];
+    }
+
+    public static String getCurrentUrl() {
+        MainActivity a = current;
+        if (a == null || a.webView == null) return null;
+        try {
+            return a.webView.getUrl();
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void publishCurrentUrl() {
+        try {
+            if (webView != null && webView.getUrl() != null) {
+                currentWebUrl = webView.getUrl();
+            }
+        } catch (Throwable ignored) {}
+    }
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean busy;
     private ValueCallback<Uri[]> fileCallback;
@@ -70,12 +128,29 @@ public class MainActivity extends Activity {
     private String pendingUrl;
     private String hostUrl;
     private TextView floatingSettings;
+    private boolean probeDone;
+    private final java.util.List<String> recentErrors = new java.util.ArrayList<>();
+    private boolean bootstrapStarted;
+    private int blankCount;
+    private TextView loadErrorView;
     private AlertDialog pickerDialog;
     private static MainActivity current;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        killStaleProcesses();
         super.onCreate(savedInstanceState);
+        // 启动 3 秒后，若尚未获得内录授权，自动弹一次（无需找设置按钮）
+        try {
+            new android.os.Handler(getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!com.deh.mobile.phone.PhoneAudio.hasProjection()) {
+                        requestAudioCapture();
+                    }
+                }
+            }, 3000);
+        } catch (Throwable ignored) {}
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         runtime = ((DshApp) getApplication()).runtime;
         diag("=== app start, uid=" + android.os.Process.myUid() + " pid=" + android.os.Process.myPid() + " ===");
@@ -86,10 +161,23 @@ public class MainActivity extends Activity {
             }
         }
         requestStoragePermission();
+        if (showKernelGateIfNeeded()) return;
+        if (ensureKernelColdBoot()) return;
         buildUi();
+        if (webView == null) {
+            // WebView 创建失败（锁冲突），已提示用户，直接结束本进程避免崩溃循环
+            finishAndRemoveTask();
+            System.exit(0);
+            return;
+        }
+        com.deh.mobile.browser.BrowserEngine.init(this);
         loadHistoryLog();
         ShizukuBridge.init(this);
         DhizukuBridge.init(this);
+        com.deh.mobile.phone.PhoneApi.init(this);
+        com.deh.mobile.phone.PhoneAudio.init(this);
+        com.deh.mobile.phone.PhoneAsr.init(this);
+        com.deh.mobile.phone.PhoneUsage.init(this);
         LocalBridge.start(this);
         writeShizukuFiles();
         try {
@@ -97,11 +185,211 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         handleIntent(getIntent());
-        bootstrap();
+        probeCompatThenBootstrap();
     }
 
     private boolean isLandscape() {
         return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+    }
+
+    private void openInBrowser(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+            diag("[自适应] 已用系统浏览器打开 " + url);
+        } catch (Throwable t) {
+            diag("[自适应] 系统浏览器打开失败: " + t);
+            showLoadError("无法打开浏览器：" + t);
+        }
+    }
+
+    private String loadPolyfill() {
+        // 兼容层已停用：内核由 KernelGate 统一接管，不再注入 polyfill
+        if (true) return "";
+        try {
+            java.io.File f = new java.io.File("/storage/emulated/0/DEH/polyfill.js");
+            if (f.isFile() && f.length() > 0) {
+                byte[] buf = new byte[(int) f.length()];
+                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                int n = in.read(buf);
+                in.close();
+                if (n > 0) {
+                    diag("polyfill: 使用外部 polyfill.js（" + n + " 字节）");
+                    return new String(buf, 0, n, "UTF-8");
+                }
+            }
+        } catch (Throwable t) {
+            diag("polyfill external read error: " + t);
+        }
+        return JsCompat.ALL;
+    }
+
+    /** 把不兼容的 WebView 信息预填到 GitHub Issue（用户用自己的 GitHub 账号提交）。 */
+    private void reportIncompatibleWebView() {
+        try {
+            String pkg = "";
+            String ver = "";
+            try {
+                android.content.pm.PackageInfo pi = android.webkit.WebView.getCurrentWebViewPackage();
+                if (pi != null) {
+                    pkg = pi.packageName == null ? "" : pi.packageName;
+                    ver = pi.versionName == null ? "" : pi.versionName;
+                }
+            } catch (Throwable ignored) {
+            }
+            String profile = JsCompat.PROFILE == null ? "未知（探测未完成）" : JsCompat.PROFILE.toString();
+            StringBuilder errs = new StringBuilder();
+            synchronized (recentErrors) {
+                for (String e : recentErrors) {
+                    errs.append("- ").append(e).append("\n");
+                }
+            }
+            if (errs.length() == 0) errs.append("- （暂无错误记录）\n");
+            String body = "## WebView 不兼容反馈\n\n"
+                    + "- WebView 包名: `" + pkg + "`\n"
+                    + "- WebView 版本: `" + ver + "`\n"
+                    + "- Android SDK: " + android.os.Build.VERSION.SDK_INT + "\n"
+                    + "- 设备: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + "\n"
+                    + "- ABI: " + (android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "?") + "\n"
+                    + "- 探测结果: " + profile + "\n"
+                    + "- 应用版本: 3.0-stable\n\n"
+                    + "### 最近 JS 错误\n" + errs + "\n"
+                    + "（提交后维护者会统一适配该 WebView 版本）\n";
+            String title = "[WebView 不兼容] " + (pkg.isEmpty() ? "unknown" : pkg) + " " + ver;
+            String url = "https://github.com/Coldwind1019/DeepSeek-Harness-Mobile/issues/new"
+                    + "?title=" + java.net.URLEncoder.encode(title, "UTF-8")
+                    + "&body=" + java.net.URLEncoder.encode(body, "UTF-8")
+                    + "&labels=webview-compat";
+            diag("[反馈] 打开 GitHub Issue: " + url);
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (Throwable t) {
+            diag("[反馈] 打开失败: " + t);
+            Toast.makeText(this, "打开浏览器失败：" + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void probeCompatThenBootstrap() {
+        try {
+            WebViewProbe.Result wv = WebViewProbe.detect(this);
+            diag("[检测] " + wv);
+            probeDone = false;
+            webView.setVisibility(View.INVISIBLE);
+            webView.loadData("<html><body>probe</body></html>", "text/html", "UTF-8");
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    probeAttempt(0);
+                }
+            }, 300);
+        } catch (Throwable t) {
+            diag("probe error: " + t);
+            bootstrapSafely();
+        }
+    }
+
+    private void probeAttempt(final int attempt) {
+        if (probeDone) return;
+        try {
+            webView.evaluateJavascript(JsCompat.PROBE_JS, new ValueCallback<String>() {
+                @Override
+                public void onReceiveValue(String value) {
+                    if (probeDone) return;
+                    if (value != null && value.contains("staticBlock")) {
+                        try {
+                            JsCompat.PROFILE = JsCompat.parseProfile(value);
+                            diag("[自适应] 探测完成（第 " + (attempt + 1) + " 次尝试）: " + JsCompat.PROFILE);
+                        } catch (Throwable t) {
+                            diag("probe parse error: " + t);
+                        }
+                        probeDone = true;
+                        bootstrapSafely();
+                        return;
+                    }
+                    retryProbe(attempt + 1);
+                }
+            });
+        } catch (Throwable t) {
+            retryProbe(attempt + 1);
+        }
+    }
+
+    private void retryProbe(final int attempt) {
+        if (probeDone) return;
+        if (attempt >= 10) {
+            probeDone = true;
+            JsCompat.PROFILE = fallbackProfile();
+            diag("[自适应] 探测未完成（10 次轮询），改用版本探测: " + JsCompat.PROFILE);
+            bootstrapSafely();
+            return;
+        }
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                probeAttempt(attempt);
+            }
+        }, 400);
+    }
+
+    private void bootstrapSafely() {
+        if (bootstrapStarted) return;
+        bootstrapStarted = true;
+        bootstrap();
+    }
+
+    private JsCompat.Profile fallbackProfile() {
+        JsCompat.Profile p = new JsCompat.Profile();
+        try {
+            android.content.pm.PackageInfo pi = android.webkit.WebView.getCurrentWebViewPackage();
+            String pkg = pi == null ? "" : pi.packageName;
+            String ver = pi == null || pi.versionName == null ? "" : pi.versionName;
+            boolean huawei = pkg.contains("huawei");
+            boolean google = pkg.contains("google") || pkg.contains("android.webview");
+            int major = 0;
+            try {
+                major = Integer.parseInt(ver.split("\\.")[0]);
+            } catch (Throwable ignored) {
+            }
+            if (!huawei && google && major >= 119) {
+                p.staticBlock = true;
+                p.classFields = true;
+                p.nullishAssign = true;
+                p.withResolvers = true;
+                p.hasOwn = true;
+                p.arrayAt = true;
+                p.replaceAll = true;
+                p.structuredClone = true;
+                p.queueMicrotask = true;
+                p.letConst = true;
+                p.classSupport = true;
+            } else {
+                p.letConst = true;
+                p.classSupport = true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return p;
+    }
+
+    /** 启动时清理同包残留进程，避免 WebView 数据目录锁冲突（多进程会直接崩）。 */
+    private void killStaleProcesses() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return;
+            int myPid = android.os.Process.myPid();
+            java.util.List<android.app.ActivityManager.RunningAppProcessInfo> procs = am.getRunningAppProcesses();
+            if (procs == null) return;
+            for (android.app.ActivityManager.RunningAppProcessInfo p : procs) {
+                if (p.pid == myPid) continue;
+                if (p.processName != null && p.processName.equals(getPackageName())) {
+                    diag("[启动] 发现残留进程 pid=" + p.pid + "，清理以避免 WebView 锁冲突");
+                    am.killBackgroundProcesses(getPackageName());
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            diag("[启动] 清理残留进程失败: " + t);
+        }
     }
 
     private void buildUi() {
@@ -128,18 +416,40 @@ public class MainActivity extends Activity {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("DeepSeek Harness");
-        title.setTextSize(20);
+        title.setText("DeepSeek Harness Embodied Terminal");
+        title.setTextSize(16);
+        title.setMaxLines(2);
         title.setTextColor(0xFFE8EAED);
         title.setTypeface(null, android.graphics.Typeface.BOLD);
         titleCol.addView(title);
         TextView subtitle = new TextView(this);
-        subtitle.setText("手机本地运行 · 独立版");
+        subtitle.setText("DeepSeek Harness 具身终端 - DS-HET");
         subtitle.setTextSize(12);
         subtitle.setTextColor(0xFF9AA3B2);
         titleCol.addView(subtitle);
         titleRow.addView(titleCol);
         info.addView(titleRow);
+
+        // 启动流光动画
+        try {
+            View glow = new View(this);
+            android.graphics.drawable.GradientDrawable gd =
+                    new android.graphics.drawable.GradientDrawable(
+                            android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                            new int[]{0xFF4F46E5, 0xFF22D3EE, 0xFF4F46E5});
+            gd.setCornerRadius(dp(2));
+            glow.setBackground(gd);
+            LinearLayout.LayoutParams glowLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(3));
+            glowLp.topMargin = dp(12);
+            info.addView(glow, glowLp);
+            android.animation.ObjectAnimator ga = android.animation.ObjectAnimator.ofFloat(
+                    glow, "alpha", 0.3f, 1f, 0.3f);
+            ga.setDuration(2000);
+            ga.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            ga.start();
+        } catch (Throwable ignored) {
+        }
 
         statusText = new TextView(this);
         statusText.setTextSize(13);
@@ -153,6 +463,26 @@ public class MainActivity extends Activity {
         workText.setPadding(0, dp(6), 0, 0);
         workText.setText("工作区：" + runtime.workModeLabel() + "\n" + runtime.workRoot.getAbsolutePath());
         info.addView(workText);
+
+        kernelText = new TextView(this);
+        kernelText.setTextSize(11);
+        kernelText.setTextColor(0xFF8AB4F8);
+        kernelText.setPadding(0, dp(8), 0, 0);
+        // 主动探一次 UA：此刻若已挂载内置内核，拿到的就是“运行内核”
+        try {
+            WebViewProbe.detect(this);
+        } catch (Throwable ignored) {
+        }
+        kernelText.setText(kernelLine());
+        info.addView(kernelText);
+        try {
+            mainHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (kernelText != null) kernelText.setText(kernelLine());
+                }
+            }, 2500);
+        } catch (Throwable ignored) {
+        }
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -180,7 +510,20 @@ public class MainActivity extends Activity {
         });
         LinearLayout.LayoutParams btnLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         btnLp2.topMargin = dp(12);
+        btnLp2.rightMargin = dp(8);
         buttons.addView(settings, btnLp2);
+        Button browserBtn = new Button(this);
+        browserBtn.setText("浏览器");
+        browserBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                com.deh.mobile.browser.BrowserEngine.openUi();
+            }
+        });
+        LinearLayout.LayoutParams btnLp3 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        btnLp3.topMargin = dp(12);
+        btnLp3.leftMargin = dp(8);
+        buttons.addView(browserBtn, btnLp3);
+
         info.addView(buttons);
 
         logScroll = new ScrollView(this);
@@ -209,12 +552,218 @@ public class MainActivity extends Activity {
         root.addView(setupView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        webView = new WebView(this);
+        try {
+            webView = new WebView(this);
+        } catch (Throwable t) {
+            // WebView 数据目录锁冲突（旧进程残留）：提示而不是崩溃循环
+            diag("[启动] WebView 创建失败（锁冲突）: " + t);
+            try {
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("应用有残留实例")
+                        .setMessage("检测到另一个 DeepSeek Harness 实例仍在运行（WebView 锁冲突）。\n\n请到系统「最近任务」彻底划掉本应用（或重启手机）后再打开。")
+                        .setPositiveButton("退出", new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface d, int w) {
+                                finishAndRemoveTask();
+                                System.exit(0);
+                            }
+                        })
+                        .setCancelable(false)
+                        .show();
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
         webView.setVisibility(View.GONE);
         root.addView(webView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+    }
+
+    /** 内核闸门：需要装且未就绪 → 只显示部署页（不创建 WebView）。 */
+    private boolean showKernelGateIfNeeded() {
+        try {
+            com.deh.mobile.kernel.KernelGate.Status st =
+                    com.deh.mobile.kernel.KernelGate.evaluate(this);
+            diag("[内核] " + st);
+            if (!st.needInstall || st.ready) return false;
+            showKernelDeploy();
+            return true;
+        } catch (Throwable t) {
+            diag("[内核] 闸门异常，放行: " + t);
+            return false;
+        }
+    }
+
+    private void showKernelDeploy() {
+        // 此刻 WebViewUpgrade 还没挂载，是本进程唯一能探到“真实系统内核”的时机
+        try {
+            WebViewProbe.Result r = WebViewProbe.detect(this);
+            if (r != null && r.chromeMajor > 0) {
+                com.deh.mobile.kernel.KernelGate.prefs(this).edit()
+                        .putInt(com.deh.mobile.kernel.KernelGate.K_SYS_CHROME, r.chromeMajor)
+                        .putString(com.deh.mobile.kernel.KernelGate.K_SYS_UA, r.ua == null ? "" : r.ua)
+                        .commit();
+                diag("[内核] 系统内核真实版本: Chromium " + r.chromeMajor);
+            } else {
+                diag("[内核] 系统内核探测无结果: " + r);
+            }
+        } catch (Throwable t) {
+            diag("[内核] 系统内核探测失败: " + t);
+        }
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(56), dp(24), dp(24));
+        box.setBackgroundColor(0xFF0B1020);
+
+        android.widget.TextView title = new android.widget.TextView(this);
+        title.setText("正在部署浏览器内核");
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(20);
+        box.addView(title);
+
+        final android.widget.TextView msg = new android.widget.TextView(this);
+        msg.setText("准备中…");
+        msg.setTextColor(0xFFB0B8CC);
+        msg.setTextSize(13);
+        msg.setPadding(0, dp(12), 0, dp(12));
+        box.addView(msg);
+
+        final android.widget.ProgressBar bar = new android.widget.ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgress(0);
+        box.addView(bar, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(8)));
+
+        final android.widget.TextView log = new android.widget.TextView(this);
+        log.setTextColor(0xFF7A8599);
+        log.setTextSize(11);
+        log.setPadding(0, dp(16), 0, 0);
+        box.addView(log);
+
+        setContentView(box);
+
+        final com.deh.mobile.kernel.KernelDeployer deployer =
+                new com.deh.mobile.kernel.KernelDeployer(this);
+        deployer.start(new com.deh.mobile.kernel.KernelDeployer.Listener() {
+            @Override public void onPhase(final String phase, final int percent, final String message) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (percent >= 0) bar.setProgress(percent);
+                        msg.setText(phase + "  " + (percent >= 0 ? percent + "%" : "") + "  " + message);
+                        log.setText(log.getText() + "\n" + phase + ": " + message);
+                    }
+                });
+            }
+
+            @Override public void onDone(java.io.File apk) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        msg.setText("内核装好了，正在重启…");
+                        bar.setProgress(100);
+                    }
+                });
+                new android.os.Handler(getMainLooper()).postDelayed(new Runnable() {
+                    @Override public void run() {
+                        restartSelf();
+                    }
+                }, 1500);
+            }
+
+            @Override public void onError(final String reason) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        msg.setText("部署失败：" + reason + "\n检查网络后重开 App 重试。");
+                    }
+                });
+            }
+        });
+    }
+
+    private void restartSelf() {
+        try {
+            android.app.AlarmManager am = (android.app.AlarmManager) getSystemService(ALARM_SERVICE);
+            android.content.Intent i = new android.content.Intent(this, MainActivity.class);
+            i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(this, 42, i,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            if (am != null) am.set(android.app.AlarmManager.RTC, System.currentTimeMillis() + 800, pi);
+        } catch (Throwable ignored) {
+        }
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** 内核没生效（UA 仍是旧内核）时自动冷启动一次，避免白屏。 */
+    private boolean ensureKernelColdBoot() {
+        try {
+            com.deh.mobile.kernel.KernelGate.Status st =
+                    com.deh.mobile.kernel.KernelGate.evaluate(this);
+            if (!st.needInstall || !st.ready) return false;
+            WebViewProbe.Result r = WebViewProbe.detect(this);
+            if (r == null || r.chromeMajor <= 0) return false;
+            if (r.chromeMajor >= 119) {
+                com.deh.mobile.kernel.KernelGate.prefs(this).edit()
+                        .putBoolean("cold_boot_retry", false).commit();
+                return false;
+            }
+            boolean retried = com.deh.mobile.kernel.KernelGate.prefs(this)
+                    .getBoolean("cold_boot_retry", false);
+            if (retried) {
+                diag("[内核] 冷启动后仍是 Chromium " + r.chromeMajor + "，放弃重启");
+                return false;
+            }
+            com.deh.mobile.kernel.KernelGate.prefs(this).edit()
+                    .putBoolean("cold_boot_retry", true).commit();
+            diag("[内核] 内核未生效（Chromium " + r.chromeMajor + "），执行一次冷启动");
+            new android.os.Handler(getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    restartSelf();
+                }
+            }, 600);
+            return true;
+        } catch (Throwable t) {
+            diag("[内核] 冷启动检查失败: " + t);
+            return false;
+        }
+    }
+
+    /** 启动页显示：系统内核（PackageManager）、运行内核（UA 探测）、内置内核。 */
+    private String kernelLine() {
+        String sys = "系统内核：未探测";
+        String run = "运行内核：待探测";
+        String built = "内置内核：未安装";
+        try {
+            com.deh.mobile.kernel.KernelGate.Status st =
+                    com.deh.mobile.kernel.KernelGate.evaluate(this);
+            int sysChrome = com.deh.mobile.kernel.KernelGate.prefs(this)
+                    .getInt(com.deh.mobile.kernel.KernelGate.K_SYS_CHROME, 0);
+            if (sysChrome > 0) {
+                sys = "系统内核：Chromium " + sysChrome + "（首次探测）";
+            } else if (!st.systemPkg.isEmpty()) {
+                sys = "系统内核：" + st.systemPkg + " " + (st.systemVersion == null ? "" : st.systemVersion)
+                        + "（Chromium 版本需首次部署时探测）";
+            }
+            WebViewProbe.Result r = WebViewProbe.LAST;
+            if (r != null && r.chromeMajor > 0) {
+                run = "运行内核：Chromium " + r.chromeMajor + "（UA）";
+            } else if (r != null) {
+                run = "运行内核：厂商包，版本不可解析";
+            }
+            String id = com.deh.mobile.kernel.KernelGate.prefs(this)
+                    .getString(com.deh.mobile.kernel.KernelGate.K_ID, "");
+            if (!id.isEmpty()) {
+                built = "内置内核：Chromium " + id;
+            } else if (st.needInstall) {
+                built = "内置内核：待部署（首次启动需下载）";
+            } else {
+                built = "内置内核：不需要（系统内核已达标）";
+            }
+        } catch (Throwable ignored) {
+        }
+        return sys + "\n" + run + "\n" + built;
     }
 
     private void diag(String message) {
@@ -323,6 +872,8 @@ public class MainActivity extends Activity {
 
     private void startHostWork() {
         busy = true;
+        hostUrl = null;
+        runtime.lastUrl = null;
         status("正在启动 DeepSeek Harness...");
         new Thread(new Runnable() {
             @Override
@@ -347,6 +898,7 @@ public class MainActivity extends Activity {
     }
 
     private void showWeb(String url) {
+        blankCount = 0;
         if (!resumed) {
             pendingUrl = url;
             return;
@@ -359,7 +911,15 @@ public class MainActivity extends Activity {
         hostUrl = url;
         runtime.lastUrl = url;
         diag("showWeb url=" + url + " resumed=" + resumed + " w=" + webView.getWidth() + " h=" + webView.getHeight());
+        if (JsCompat.PROFILE != null && JsCompat.PROFILE.tooOld()) {
+            diag("[自适应] WebView 过于老旧（连 class/let 都不支持），改用系统浏览器打开");
+            showLoadError("当前 WebView 过旧，已尝试用系统浏览器打开。可安装最新 WebView 后重开本应用。");
+            openInBrowser(url);
+            return;
+        }
+        checkWebViewVersion();
         webView.loadUrl(url);
+        publishCurrentUrl();
         applyZoom();
         try {
             webView.onResume();
@@ -377,7 +937,6 @@ public class MainActivity extends Activity {
                 } catch (Throwable ignored) {
                 }
                 diag("render-reset done, w=" + webView.getWidth() + " h=" + webView.getHeight());
-                checkWebBlank();
             }
         }, 2500);
         webView.postDelayed(new Runnable() {
@@ -385,7 +944,13 @@ public class MainActivity extends Activity {
             public void run() {
                 checkWebBlank();
             }
-        }, 7000);
+        }, 8000);
+        webView.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                checkWebBlank();
+            }
+        }, 15000);
         try {
             startForegroundService(new Intent(this, DshService.class));
         } catch (Exception ignored) {
@@ -406,9 +971,81 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void checkWebViewVersion() {
+        try {
+            android.content.pm.PackageInfo p = WebView.getCurrentWebViewPackage();
+            if (p == null) {
+                diag("webview: unknown");
+                return;
+            }
+            String ver = p.versionName == null ? "" : p.versionName;
+            diag("webview: " + p.packageName + " " + ver);
+            String major = ver.split("\\.")[0];
+            int maj = 0;
+            try {
+                maj = Integer.parseInt(major);
+            } catch (Throwable ignored) {
+            }
+            if (maj > 0 && maj < 119) {
+                diag("webview 较旧（" + ver + "），由自适应兼容层接管（转译 + polyfill）");
+            }
+        } catch (Throwable t) {
+            diag("webview check error: " + t);
+        }
+    }
+
+    private void showLoadError(final String message) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                diag("LOAD ERROR: " + message);
+                if (loadErrorView == null) {
+                    loadErrorView = new TextView(MainActivity.this);
+                    loadErrorView.setTextSize(12);
+                    loadErrorView.setTextColor(0xFFFFD7D7);
+                    loadErrorView.setBackgroundColor(0xE61A1414);
+                    loadErrorView.setPadding(dp(14), dp(10), dp(14), dp(10));
+                    loadErrorView.setOnClickListener(new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            hideLoadError();
+                            blankCount = 0;
+                            if (hostUrl != null) webView.loadUrl(hostUrl);
+                        }
+                    });
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+                    lp.gravity = android.view.Gravity.TOP;
+                    lp.topMargin = dp(90);
+                    root.addView(loadErrorView, lp);
+                }
+                loadErrorView.setText("⚠ 加载异常（点击重试）\n" + message);
+                loadErrorView.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
+    private void hideLoadError() {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (loadErrorView != null) loadErrorView.setVisibility(View.GONE);
+            }
+        });
+    }
+
     private void configureWebView() {
         WebSettings settings = webView.getSettings();
+        // STARTUP_CACHE_PURGE: 插件更新后需清掉 WebView 缓存，否则前端仍跑旧 bundle
+        try {
+            webView.clearCache(true);
+            android.webkit.WebStorage.getInstance().deleteAllData();
+            diag("[缓存] 启动时已清除 WebView 缓存");
+        } catch (Throwable t) { diag("[缓存] 清理失败: " + t); }
         settings.setJavaScriptEnabled(true);
+        // liveshare 登录要开弹窗（window.open），否则报“无法打开登录窗口”
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
@@ -425,6 +1062,106 @@ public class MainActivity extends Activity {
         cookieManager.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                diag("pageFinished " + url);
+                // 记录当前页面 URL（供控制端 /current 打开同一会话）
+                try {
+                    if (url != null) { currentWebUrl = url; }
+                } catch (Throwable ignored) {}
+                if ("about:blank".equals(url) && !probeDone) {
+                    try {
+                        webView.evaluateJavascript(JsCompat.PROBE_JS, new ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String value) {
+                                try {
+                                    JsCompat.PROFILE = JsCompat.parseProfile(value);
+                                    diag("[自适应] 探测结果: " + JsCompat.PROFILE);
+                                } catch (Throwable t) {
+                                    diag("probe parse error: " + t);
+                                }
+                                probeDone = true;
+                                bootstrapSafely();
+                            }
+                        });
+                    } catch (Throwable t) {
+                        diag("probe evaluate error: " + t);
+                        probeDone = true;
+                        bootstrapSafely();
+                    }
+                    return;
+                }
+                try {
+                    webView.evaluateJavascript(AutoFix.AGENT, null);
+                    // liveshare 登录：记住 window.open 的返回值，供授权结果伪造 source
+                    webView.evaluateJavascript(
+                            "(function(){if(window.__lensOpenPatched)return;window.__lensOpenPatched=true;"
+                            + "var o=window.open;window.open=function(){var w=o.apply(window,arguments);"
+                            + "window.__lensPopup=w;return w;};})()", null);
+                    diag("autofix agent injected");
+                } catch (Throwable t) {
+                    diag("autofix agent error: " + t);
+                }
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                try {
+                    webView.evaluateJavascript(loadPolyfill(), null);
+                    diag("polyfill via onPageStarted " + url);
+                } catch (Throwable t) {
+                    diag("polyfill onPageStarted error: " + t);
+                }
+            }
+
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                try {
+                    String url = request.getUrl() == null ? "" : request.getUrl().toString();
+                    boolean isIndex = url.equals("http://127.0.0.1:38600/")
+                            || url.startsWith("http://127.0.0.1:38600/?");
+                    if (isIndex) {
+                        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                        conn.setConnectTimeout(3000);
+                        conn.setReadTimeout(6000);
+                        try {
+                            if (conn.getResponseCode() == 200) {
+                                java.io.InputStream in = conn.getInputStream();
+                                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                                byte[] buffer = new byte[8192];
+                                int n;
+                                while ((n = in.read(buffer)) >= 0) bos.write(buffer, 0, n);
+                                in.close();
+                                String html = new String(bos.toByteArray(), "UTF-8");
+                                int head = html.indexOf("<head>");
+                                if (head >= 0) {
+                                    html = html.substring(0, head + 6) + "<script>" + POLYFILL_JS + "</script>" + html.substring(head + 6);
+                                } else {
+                                    html = "<script>" + POLYFILL_JS + "</script>" + html;
+                                }
+                                diag("polyfill injected for " + url);
+                                return new android.webkit.WebResourceResponse("text/html", "UTF-8",
+                                        new java.io.ByteArrayInputStream(html.getBytes("UTF-8")));
+                            }
+                        } finally {
+                            conn.disconnect();
+                        }
+                    }
+                } catch (Throwable t) {
+                    diag("polyfill intercept error: " + t);
+                }
+                return null;
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, android.webkit.WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    diag("main frame error: " + error.getDescription() + " url=" + (request.getUrl() == null ? "" : request.getUrl().toString()));
+                }
+            }
+
             @Override
             public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
                 root.removeView(view);
@@ -453,6 +1190,134 @@ public class MainActivity extends Activity {
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage msg) {
+                String text = msg == null ? "" : msg.message();
+                diag("console[" + (msg == null ? "" : msg.sourceId() + ":" + msg.lineNumber()) + "] " + text);
+                String kind = AutoFix.classify(text);
+                if (text != null && !text.isEmpty() && (text.contains("not a function") || text.contains("not defined")
+                        || text.contains("SyntaxError") || text.contains("Unexpected token"))) {
+                    synchronized (recentErrors) {
+                        recentErrors.add(text.length() > 160 ? text.substring(0, 160) : text);
+                        while (recentErrors.size() > 8) recentErrors.remove(0);
+                    }
+                }
+                if ("api".equals(kind)) {
+                    String api = AutoFix.missingApi(text);
+                    diag("autofix: 识别到缺失 API " + api + "，自动注入兼容层");
+                    if (api != null && !api.isEmpty() && !JsCompat.isBuiltInApi(api)) {
+                        diag("autofix: 内置兼容层未覆盖 " + api + "（可在设置里反馈不兼容 WebView）");
+                    }
+                    try {
+                        webView.evaluateJavascript(loadPolyfill(), null);
+                        webView.evaluateJavascript(AutoFix.AGENT, null);
+                    } catch (Throwable t) {
+                        diag("autofix inject error: " + t);
+                    }
+                } else if ("syntax".equals(kind)) {
+                    diag("autofix: 识别到语法错误（前端已转译；不重载，避免循环）");
+                } else if ("runtime".equals(kind)) {
+                    diag("autofix: 页面运行时错误，注入兼容层兜底");
+                    try {
+                        webView.evaluateJavascript(loadPolyfill(), null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture,
+                                          android.os.Message resultMsg) {
+                // liveshare 登录弹窗：真正显示子 WebView，并把授权结果直接回传主页面
+                try {
+                    final WebView popup = new WebView(MainActivity.this);
+                    WebSettings ps = popup.getSettings();
+                    ps.setJavaScriptEnabled(true);
+                    ps.setDomStorageEnabled(true);
+                    final FrameLayout stage = new FrameLayout(MainActivity.this);
+                    stage.setBackgroundColor(0xEE0B1020);
+                    stage.addView(popup, new FrameLayout.LayoutParams(
+                            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                    android.widget.Button closeBtn = new android.widget.Button(MainActivity.this);
+                    closeBtn.setText("关闭");
+                    FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(96), dp(44),
+                            android.view.Gravity.TOP | android.view.Gravity.RIGHT);
+                    clp.setMargins(0, dp(28), dp(14), 0);
+                    stage.addView(closeBtn, clp);
+                    closeBtn.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            try {
+                                if (root != null) root.removeView(stage);
+                                popup.destroy();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    popup.setWebChromeClient(new android.webkit.WebChromeClient() {
+                        @Override public boolean onConsoleMessage(android.webkit.ConsoleMessage m) {
+                            diag("popup console: " + (m == null ? "" : m.message()));
+                            return false;
+                        }
+                    });
+                    popup.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public void onPageFinished(WebView v, String url) {
+                            diag("popup " + url);
+                            try {
+                                v.evaluateJavascript(
+                                        "(function(){try{return (document.body?document.body.innerText:'').slice(0,60)"
+                                        + "+'|opener='+(!!window.opener)+'|url='+location.href}catch(e){return 'err '+e}})()",
+                                        new ValueCallback<String>() {
+                                            @Override public void onReceiveValue(String x) {
+                                                diag("popup state: " + x);
+                                            }
+                                        });
+                            } catch (Throwable ignored) {
+                            }
+                            try {
+                                if (url != null && url.contains("/__liveshare/owner-authorize")) {
+                                    String state = null;
+                                    int i = url.indexOf("state=");
+                                    if (i >= 0) {
+                                        String rest = url.substring(i + 6);
+                                        int amp = rest.indexOf('&');
+                                        state = amp >= 0 ? rest.substring(0, amp) : rest;
+                                    }
+                                    if (state != null && !state.isEmpty() && webView != null) {
+                                        String st = state.replace("'", "\\'");
+                                        String js = "(function(){try{"
+                                                + "var d={type:'liveshare-auth-code',state:'" + st + "',code:'local'};"
+                                                + "var src=window.__lensPopup||null;"
+                                                + "var ev=new MessageEvent('message',{data:d,origin:window.location.origin,source:src});"
+                                                + "window.dispatchEvent(ev);"
+                                                + "}catch(e){}})()";
+                                        webView.evaluateJavascript(js, null);
+                                        diag("popup -> auth-code delivered");
+                                        if (root != null) root.removeView(stage);
+                                        popup.destroy();
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                    if (resultMsg != null && resultMsg.obj instanceof WebView.WebViewTransport) {
+                        ((WebView.WebViewTransport) resultMsg.obj).setWebView(popup);
+                        resultMsg.sendToTarget();
+                        if (root != null) {
+                            root.addView(stage, new FrameLayout.LayoutParams(
+                                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                        }
+                        diag("onCreateWindow: popup shown");
+                        return true;
+                    }
+                } catch (Throwable t) {
+                    diag("onCreateWindow error: " + t);
+                }
+                return false;
+            }
+
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (fileCallback != null) {
@@ -489,22 +1354,44 @@ public class MainActivity extends Activity {
         }
         try {
             webView.evaluateJavascript(
-                    "(function(){try{return (document.body&&document.body.innerText?document.body.innerText.length:0)}catch(e){return -1}})()",
+                    "(function(){try{var t=(document.body&&document.body.innerText)?document.body.innerText.length:-1;return document.readyState+'|'+t}catch(e){return 'error|-1'}})()",
                     new ValueCallback<String>() {
                         @Override
                         public void onReceiveValue(String value) {
+                            String raw = value == null ? "" : value.trim();
+                            if (raw.startsWith("\"") && raw.endsWith("\"")) raw = raw.substring(1, raw.length() - 1);
+                            String ready = "unknown";
                             int length = -1;
-                            try {
-                                length = Integer.parseInt(value == null ? "-1" : value.trim());
-                            } catch (Throwable ignored) {
+                            int bar = raw.indexOf('|');
+                            if (bar >= 0) {
+                                ready = raw.substring(0, bar);
+                                try {
+                                    length = Integer.parseInt(raw.substring(bar + 1).trim());
+                                } catch (Throwable ignored) {
+                                }
                             }
                             int w = webView.getWidth();
                             int h = webView.getHeight();
                             int ch = webView.getContentHeight();
-                            diag("checkBlank text=" + length + " w=" + w + " h=" + h + " contentH=" + ch);
-                            if (hostUrl != null && (length >= 0 && length < 80) || (w <= 0 || h <= 0)) {
-                                diag("reload triggered");
-                                webView.loadUrl(hostUrl);
+                            diag("checkBlank ready=" + ready + " text=" + length + " w=" + w + " h=" + h + " contentH=" + ch + " count=" + blankCount);
+                            // 页面还没加载完 → 继续等待，不要 reload
+                            if (!"complete".equals(ready)) {
+                                diag("not complete, wait");
+                                return;
+                            }
+                            boolean blank = (length >= 0 && length < 10) || (w <= 0 || h <= 0);
+                            if (blank) {
+                                blankCount++;
+                                diag("blank detected, count=" + blankCount);
+                                if (blankCount <= 1 && hostUrl != null) {
+                                    diag("reload triggered (once)");
+                                    webView.loadUrl(hostUrl);
+                                } else {
+                                    showLoadError("页面空白。URL: " + hostUrl);
+                                }
+                            } else {
+                                blankCount = 0;
+                                hideLoadError();
                             }
                         }
                     });
@@ -549,6 +1436,15 @@ public class MainActivity extends Activity {
     };
 
     private void appendLog(String line) {
+        // 同时写到外部，便于 adb 读取（App 私有目录 adb 读不到）
+        try {
+            File file = new File("/storage/emulated/0/DEH/app.log");
+            if (file.length() > 1048576) file.delete();
+            FileOutputStream out = new FileOutputStream(file, true);
+            out.write((line + "\n").getBytes("UTF-8"));
+            out.close();
+        } catch (Exception ignored) {
+        }
         try {
             File dir = new File(getFilesDir(), "dsh");
             if (!dir.exists()) dir.mkdirs();
@@ -588,6 +1484,402 @@ public class MainActivity extends Activity {
         logger.onLog("[ERROR] " + message);
     }
 
+
+    private String currentDshVersion() {
+        try {
+            java.io.File pkg = new java.io.File(runtime.rootfs, "usr/local/node-v24.21.0-linux-arm64/lib/node_modules/@deepseek-ai/dsh/package.json");
+            if (!pkg.isFile()) return "未安装";
+            byte[] data = new byte[(int) pkg.length()];
+            java.io.FileInputStream in = new java.io.FileInputStream(pkg);
+            int n = in.read(data);
+            in.close();
+            org.json.JSONObject json = new org.json.JSONObject(new String(data, 0, n, "UTF-8"));
+            return json.optString("version", "?");
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private void showDshVersionPicker() {
+        final String current = currentDshVersion();
+        Toast.makeText(this, "获取版本列表…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final java.util.List<String> versions = runtime.listDshVersions(new Runtime.LogListener() {
+                    @Override
+                    public void onLog(String line) {
+                        diag(line);
+                    }
+                });
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (versions.isEmpty()) {
+                            showLoadError("获取 DSH 版本列表失败（检查网络/npm）");
+                            return;
+                        }
+                        final String[] items = new String[versions.size()];
+                        int checked = -1;
+                        for (int i = 0; i < versions.size(); i++) {
+                            items[i] = versions.get(i) + (versions.get(i).equals(current) ? "（当前）" : "");
+                            if (versions.get(i).equals(current)) checked = i;
+                        }
+                        new android.app.AlertDialog.Builder(MainActivity.this)
+                                .setTitle("选择 DSH 版本（当前 " + current + "）")
+                                .setSingleChoiceItems(items, checked, new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface dialog, final int which) {
+                                        dialog.dismiss();
+                                        final String version = versions.get(which);
+                                        new android.app.AlertDialog.Builder(MainActivity.this)
+                                                .setTitle("切换到 " + version + "？")
+                                                .setMessage("将安装该版本并清空兼容前端；重启 App 后自动重新转译前端。")
+                                                .setPositiveButton("切换", new android.content.DialogInterface.OnClickListener() {
+                                                    @Override
+                                                    public void onClick(android.content.DialogInterface dialog2, int w) {
+                                                        final android.app.AlertDialog progress = new android.app.AlertDialog.Builder(MainActivity.this)
+                                                                .setTitle("正在安装 DSH " + version)
+                                                                .setMessage("预检 → 备份 → 安装 → 校验…\n（可能需要几分钟）")
+                                                                .setCancelable(false)
+                                                                .create();
+                                                        progress.show();
+                                                        new Thread(new Runnable() {
+                                                            @Override
+                                                            public void run() {
+                                                                final StringBuilder logBuf = new StringBuilder();
+                                                                final boolean ok = runtime.installDshVersion(version, new Runtime.LogListener() {
+                                                                    @Override
+                                                                    public void onLog(String line) {
+                                                                        diag(line);
+                                                                        logBuf.append(line).append("\n");
+                                                                    }
+                                                                });
+                                                                mainHandler.post(new Runnable() {
+                                                                    @Override
+                                                                    public void run() {
+                                                                        progress.dismiss();
+                                                                        new android.app.AlertDialog.Builder(MainActivity.this)
+                                                                                .setTitle(ok ? "切换成功" : "切换失败（已回滚）")
+                                                                                .setMessage(ok
+                                                                                        ? "已安装 " + version + "。重启 App 生效；首次启动会自动重新转译兼容前端。"
+                                                                                        : "安装未通过校验，已自动回滚到原版本。可重试或检查网络/磁盘。")
+                                                                                .setPositiveButton("知道了", null)
+                                                                                .show();
+                                                                    }
+                                                                });
+                                                            }
+                                                        }).start();
+                                                    }
+                                                })
+                                                .setNegativeButton("取消", null)
+                                                .show();
+                                    }
+                                })
+                                .setNegativeButton("关闭", null)
+                                .show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String readTextFile(String path) {
+        try {
+            java.io.File f = new java.io.File(path);
+            if (!f.isFile()) return "";
+            byte[] data = new byte[(int) f.length()];
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            int n = in.read(data);
+            in.close();
+            return new String(data, 0, n, "UTF-8");
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private void showSessionCleanup() {
+        Toast.makeText(this, "正在扫描会话…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    runtime.runProot("command -v zstd >/dev/null 2>&1 || (apt-get install -y -qq zstd) >/dev/null 2>&1; node /storage/emulated/0/DEH/session-titles.mjs >/dev/null 2>&1", null);
+                } catch (Throwable t) {
+                    diag("[会话] 扫描失败: " + t);
+                }
+                final String json = readTextFile("/storage/emulated/0/DEH/session-titles.json");
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        showSessionList(json);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showSessionList(String json) {
+        try {
+            org.json.JSONArray arr = json == null || json.trim().isEmpty()
+                    ? new org.json.JSONArray()
+                    : new org.json.JSONArray(json);
+            if (arr.length() == 0) {
+                showLoadError("没有扫描到会话（可能 zstd 未安装或会话目录为空）");
+                return;
+            }
+            final java.util.List<String> labels = new java.util.ArrayList<>();
+            final java.util.List<String> paths = new java.util.ArrayList<>();
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.getJSONObject(i);
+                String title = o.optString("title", "");
+                String ws = o.optString("ws", "");
+                String id = o.optString("id", "");
+                long created = o.optLong("createdAt", 0);
+                long size = o.optLong("size", 0);
+                if (title.isEmpty()) {
+                    String cwd = o.optString("cwd", "");
+                    int slash = cwd.lastIndexOf('/');
+                    String base = slash >= 0 ? cwd.substring(slash + 1) : cwd;
+                    title = "（空会话" + (base.isEmpty() ? "" : " · " + base) + "）";
+                }
+                String time = "";
+                if (created > 0) {
+                    java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault());
+                    time = f.format(new java.util.Date(created));
+                }
+                labels.add(title + "\n" + time + " · " + (size / 1024) + "KB · " + ws);
+                paths.add(new java.io.File(runtime.rootfs, "root/.dsh/sessions/" + ws + "/" + id).getAbsolutePath());
+            }
+            final boolean[] checked = new boolean[labels.size()];
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("会话清理（共 " + labels.size() + " 个，勾选后彻底删除）")
+                    .setMultiChoiceItems(labels.toArray(new String[0]), checked, new android.content.DialogInterface.OnMultiChoiceClickListener() {
+                        @Override
+                        public void onClick(android.content.DialogInterface d, int which, boolean isChecked) {
+                            checked[which] = isChecked;
+                        }
+                    })
+                    .setPositiveButton("删除选中", new android.content.DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(android.content.DialogInterface d, int w) {
+                            int removed = 0;
+                            for (int i = 0; i < checked.length; i++) {
+                                if (!checked[i]) continue;
+                                if (deleteTree(new java.io.File(paths.get(i)))) removed++;
+                            }
+                            diag("[会话] 已删除 " + removed + " 个会话");
+                            Toast.makeText(MainActivity.this, "已删除 " + removed + " 个会话（重启 App 生效）", Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        } catch (Throwable t) {
+            showLoadError("会话列表解析失败: " + t);
+        }
+    }
+
+    private boolean deleteTree(java.io.File f) {
+        if (f == null) return false;
+        if (f.isDirectory()) {
+            java.io.File[] children = f.listFiles();
+            if (children != null) {
+                for (java.io.File c : children) deleteTree(c);
+            }
+        }
+        return f.delete();
+    }
+
+    private void showOtgAdb() {
+        Toast.makeText(this, "扫描 OTG ADB 设备…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                StringBuilder sb = new StringBuilder();
+                try {
+                    final android.hardware.usb.UsbManager usb = (android.hardware.usb.UsbManager) getSystemService(USB_SERVICE);
+                    java.util.List<android.hardware.usb.UsbDevice> devices = com.deh.mobile.adb.UsbHost.findAdbDevices(MainActivity.this);
+                    if (devices.isEmpty()) {
+                        sb.append("未发现 ADB USB 设备。\n\n请确认：\n1. OTG 线已连接对方手机\n2. 对方手机已开启「开发者选项 → USB 调试」\n3. 对方手机弹窗已点「允许」\n\n当前 USB 设备：");
+                        for (android.hardware.usb.UsbDevice d : usb.getDeviceList().values()) {
+                            sb.append("\n· ").append(d.getDeviceName()).append(" VID=").append(String.format("%04x", d.getVendorId())).append(" PID=").append(String.format("%04x", d.getProductId()));
+                        }
+                    } else {
+                        for (android.hardware.usb.UsbDevice d : devices) {
+                            sb.append("设备: ").append(d.getDeviceName()).append(" VID=").append(String.format("%04x", d.getVendorId())).append(" PID=").append(String.format("%04x", d.getProductId())).append("\n");
+                            if (!com.deh.mobile.adb.UsbHost.hasPermission(MainActivity.this, d)) {
+                                OtgManager.requestPermission(MainActivity.this, d);
+                                sb.append("→ 已请求 USB 授权，请点「确定」后再次点击本按钮。\n\n");
+                                continue;
+                            }
+                            try {
+                                sb.append("→ 连接中…\n");
+                                com.deh.mobile.adb.AdbManager.get().init(MainActivity.this);
+                                com.deh.mobile.adb.DeviceTarget target = com.deh.mobile.adb.AdbManager.get().connectUsb(d);
+                                sb.append("→ 已连接: ").append(target.name()).append(" (").append(target.serial()).append(")\n");
+                                try {
+                                    String model = target.getProperty("ro.product.model");
+                                    sb.append("型号: ").append(model).append("\n");
+                                } catch (Throwable t) {
+                                    sb.append("属性读取失败: ").append(t).append("\n");
+                                }
+                            } catch (Throwable t) {
+                                sb.append("→ 连接失败: ").append(t).append("\n");
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    sb.append("扫描失败: ").append(t);
+                }
+                final String text = sb.toString();
+                diag("[OTG-ADB] " + text.replace("\n", " | "));
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        new android.app.AlertDialog.Builder(MainActivity.this)
+                                .setTitle("OTG ADB（调试其他手机）")
+                                .setMessage(text)
+                                .setPositiveButton("关闭", null)
+                                .show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private long sizeOf(java.io.File f) {
+        if (f == null) return 0;
+        if (f.isFile()) return f.length();
+        long total = 0;
+        java.io.File[] children = f.listFiles();
+        if (children != null) {
+            for (java.io.File c : children) total += sizeOf(c);
+        }
+        return total;
+    }
+
+    private String fmtSize(long bytes) {
+        if (bytes >= 1024L * 1024 * 1024) return String.format(java.util.Locale.US, "%.2f GB", bytes / 1073741824.0);
+        if (bytes >= 1024L * 1024) return String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0);
+        return (bytes / 1024) + " KB";
+    }
+
+    private void showStorageAnalysis() {
+        Toast.makeText(this, "统计中…", Toast.LENGTH_SHORT).show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final StringBuilder sb = new StringBuilder();
+                final java.util.List<String[]> dirs = new java.util.ArrayList<>();
+                try {
+                    java.io.File base = runtime.base;
+                    sb.append("数据目录: ").append(base.getAbsolutePath()).append("\n\n");
+                    java.io.File[] children = base.listFiles();
+                    if (children != null) {
+                        java.util.List<java.io.File> list = new java.util.ArrayList<>();
+                        for (java.io.File c : children) list.add(c);
+                        list.sort((a, b) -> Long.compare(sizeOf(b), sizeOf(a)));
+                        for (java.io.File c : list) {
+                            long size = sizeOf(c);
+                            if (size < 1024 * 1024) continue;
+                            sb.append(c.getName()).append(": ").append(fmtSize(size)).append("\n");
+                            dirs.add(new String[]{c.getAbsolutePath(), c.getName()});
+                        }
+                    }
+                } catch (Throwable t) {
+                    sb.append("统计失败: ").append(t);
+                }
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        new android.app.AlertDialog.Builder(MainActivity.this)
+                                .setTitle("存储分析（DSH 数据）")
+                                .setMessage(sb.toString())
+                                .setPositiveButton("清理缓存类", new android.content.DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(android.content.DialogInterface d, int w) {
+                                        new Thread(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                long freed = 0;
+                                                for (String[] item : new String[][]{
+                                                        {"tmp"}, {"webpatch"}, {"bin"}
+                                                }) {
+                                                    java.io.File f = new java.io.File(runtime.base, item[0]);
+                                                    if (f.exists()) {
+                                                        long before = sizeOf(f);
+                                                        deleteTree(f);
+                                                        freed += before;
+                                                    }
+                                                }
+                                                final long total = freed;
+                                                mainHandler.post(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        Toast.makeText(MainActivity.this, "已清理 " + fmtSize(total), Toast.LENGTH_LONG).show();
+                                                    }
+                                                });
+                                            }
+                                        }).start();
+                                    }
+                                })
+                                .setNegativeButton("关闭", null)
+                                .show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /** 本机局域网 IPv4（失败返回 127.0.0.1）。 */
+    private String lanIp() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> ifs = java.net.NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                java.net.NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    java.net.InetAddress a = addrs.nextElement();
+                    if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress()) {
+                        String ip = a.getHostAddress();
+                        if (ip != null && !ip.isEmpty()) return ip;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "127.0.0.1";
+    }
+
+    /** 远控插件开关：开启=安装并加载（写 Prefs + 重启），关闭=卸载（移除 link/bundles + 重启）。 */
+    private String remoteTierLabel() {
+        return Prefs.remoteTier(this)
+                ? "已开启（点击关闭并卸载，重启生效）"
+                : "关闭（点击安装并加载，重启生效）";
+    }
+
+    private void toggleRemoteTier() {
+        boolean on = !Prefs.remoteTier(this);
+        Prefs.setRemoteTier(this, on);
+        Toast.makeText(this, on
+                ? "远控插件将安装并加载，正在重启…"
+                : "远控插件将卸载，正在重启…", Toast.LENGTH_LONG).show();
+        restartSelf();
+    }
+
+    private void toggleLiveshare() {
+        boolean on = Prefs.liveshare(this);
+        Prefs.setLiveshare(this, !on);
+        try {
+            File flag = new File("/storage/emulated/0/DEH/liveshare.on");
+            if (!on) { flag.createNewFile(); } else if (flag.exists()) { flag.delete(); }
+        } catch (Throwable ignored) {}
+        diag("liveshare: " + (!on ? "开" : "关"));
+        showSettings();
+    }
+
+
+
     private void showSettings() {
         if (settingsDialog != null && settingsDialog.isShowing()) {
             settingsDialog.dismiss();
@@ -603,10 +1895,137 @@ public class MainActivity extends Activity {
         statusView.setText("Shizuku：" + shizukuLabel());
         box.addView(statusView);
 
+
+        addSettingsButton(box, "📖 使用说明（先看这个）", new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    startActivity(new Intent(MainActivity.this, HelpActivity.class));
+                } catch (Throwable t) {
+                    Toast.makeText(MainActivity.this, "打开失败: " + t, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        addSettingsButton(box, "下载兼容前端（WebView 适配）", new Runnable() {
+            @Override
+            public void run() {
+                Toast.makeText(MainActivity.this, "开始下载兼容前端…", Toast.LENGTH_SHORT).show();
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        runtime.downloadWebpatchNow(new Runtime.LogListener() {
+                            @Override
+                            public void onLog(String line) {
+                                diag(line);
+                            }
+                        });
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                Toast.makeText(MainActivity.this, "兼容前端已更新，重启 App 生效", Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                }).start();
+            }
+        });
+        addSettingsButton(box, "存储分析（DSH 数据）", new Runnable() {
+            @Override
+            public void run() {
+                showStorageAnalysis();
+            }
+        });
+        addSettingsButton(box, "会话清理（删除 DSH 会话）", new Runnable() {
+            @Override
+            public void run() {
+                showSessionCleanup();
+            }
+        });
+        addSettingsButton(box, "清除 WebView 缓存（插件更新后必点）", new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    webView.clearCache(true);
+                    webView.clearFormData();
+                    diag("[缓存] WebView 缓存已清除");
+                    Toast.makeText(MainActivity.this, "缓存已清除，请重启 App 或重新打开页面", Toast.LENGTH_LONG).show();
+                } catch (Throwable t) {
+                    Toast.makeText(MainActivity.this, "清除失败: " + t, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        addSettingsButton(box, "OTG ADB（调试其他手机）", new Runnable() {
+            @Override
+            public void run() {
+                showOtgAdb();
+            }
+        });
+        addSettingsButton(box, "OTG 设备：" + OtgManager.summary(this).split("\n")[0] + "（点击查看）", new Runnable() {
+            @Override
+            public void run() {
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle("OTG / USB 设备")
+                        .setMessage(OtgManager.summary(MainActivity.this))
+                        .setPositiveButton("刷新", new android.content.DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(android.content.DialogInterface d, int w) {
+                                Toast.makeText(MainActivity.this, OtgManager.summary(MainActivity.this), Toast.LENGTH_LONG).show();
+                            }
+                        })
+                        .setNegativeButton("关闭", null)
+                        .show();
+            }
+        });
+        addSettingsButton(box, "反馈不兼容 WebView（GitHub）", new Runnable() {
+            @Override
+            public void run() {
+                reportIncompatibleWebView();
+            }
+        });
         addSettingsButton(box, "工作区：" + runtime.workModeLabel() + "（点击切换）", new Runnable() {
             @Override
             public void run() {
                 toggleWorkRoot();
+            }
+        });
+        addSettingsButton(box, "会话共享 LiveShare：" + (Prefs.liveshare(this) ? "已开启（重启生效）" : "关闭（点击开启）"), new Runnable() {
+            @Override public void run() { toggleLiveshare(); }
+        });
+        addSettingsButton(box, "完全权限（远控）：" + remoteTierLabel(), new Runnable() {
+            @Override public void run() { toggleRemoteTier(); }
+        });
+        addSettingsButton(box, "对话导出（多选 → ZIP，内置 DeepSeek 网页）", new Runnable() {
+            @Override public void run() { openChatExport(); }
+        });
+        addSettingsButton(box, "本机地址 " + lanIp() + ":38620（点击复制 token+地址）", new Runnable() {
+            @Override
+            public void run() {
+                String txt = "http://" + lanIp() + ":38620  token=" + LocalBridge.token();
+                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("dsh-remote", txt));
+                Toast.makeText(MainActivity.this, "已复制：" + txt, Toast.LENGTH_LONG).show();
+            }
+        });
+        addSettingsButton(box, "开启内录授权（一次，无麦克风）", new Runnable() {
+            @Override
+            public void run() {
+                requestAudioCapture();
+            }
+        });
+        addSettingsButton(box, "内录 3 秒测试", new Runnable() {
+            @Override
+            public void run() {
+                if (!com.deh.mobile.phone.PhoneAudio.hasProjection()) {
+                    Toast.makeText(MainActivity.this, "请先点上面的内录授权", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (!com.deh.mobile.phone.PhoneAudio.startCapture()) {
+                    Toast.makeText(MainActivity.this, "录音启动失败", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String p = com.deh.mobile.phone.PhoneAudio.record(3);
+                com.deh.mobile.phone.PhoneAudio.stop();
+                Toast.makeText(MainActivity.this, p == null ? ("录制失败: " + com.deh.mobile.phone.PhoneAudio.diagnostics() + "（日志 /storage/emulated/0/DEH/.phone/audio.log）") : "已录制: " + p, Toast.LENGTH_LONG).show();
             }
         });
         addSettingsButton(box, "Shizuku 权限（点击授权）", new Runnable() {
@@ -619,6 +2038,12 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 DhizukuBridge.requestPermission(MainActivity.this);
+            }
+        });
+        addSettingsButton(box, "DSH 版本：" + currentDshVersion() + "（点击选择）", new Runnable() {
+            @Override
+            public void run() {
+                showDshVersionPicker();
             }
         });
         LinearLayout zoomRow = new LinearLayout(this);
@@ -668,7 +2093,7 @@ public class MainActivity extends Activity {
 
         settingsDialog = new AlertDialog.Builder(this)
                 .setTitle("设置")
-                .setView(box)
+                .setView(makeSettingsScroll(box))
                 .setNegativeButton("关闭", null)
                 .setOnDismissListener(new DialogInterface.OnDismissListener() {
                     @Override
@@ -1012,6 +2437,21 @@ public class MainActivity extends Activity {
                     + "curl -s \"http://127.0.0.1:38620/run?token=$TOKEN&cmd=$ENC\"\n";
             writeExecutable(new File(dir, "shizuku.sh"), shizukuScript);
 
+            String otgAdbScript = "#!/bin/sh\n"
+                    + "TOKEN=$(cat /storage/emulated/0/DEH/.shizuku-token 2>/dev/null)\n"
+                    + "B=http://127.0.0.1:38620\n"
+                    + "ENC() { printf '%s' \"$1\" | python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.stdin.read()))' 2>/dev/null; }\n"
+                    + "case \"$1\" in\n"
+                    + "  list) curl -s \"$B/adb/list?token=$TOKEN\";;\n"
+                    + "  connect) curl -s \"$B/adb/connect?token=$TOKEN&device=$2\";;\n"
+                    + "  shell) shift; curl -s \"$B/adb/shell?token=$TOKEN&cmd=$(ENC \"$*\")\";;\n"
+                    + "  install) curl -s \"$B/adb/install?token=$TOKEN&path=$(ENC \"$2\")\";;\n"
+                    + "  push) curl -s \"$B/adb/push?token=$TOKEN&path=$(ENC \"$2\")&cmd=$(ENC \"$3\")\";;\n"
+                    + "  pull) curl -s \"$B/adb/pull?token=$TOKEN&path=$(ENC \"$2\")&cmd=$(ENC \"$3\")\";;\n"
+                    + "  *) echo \"用法: otg-adb.sh list|connect <device>|shell <cmd>|install <apk>|push <local> <remote>|pull <remote> <local>\";;\n"
+                    + "esac\n";
+            writeExecutable(new File(dir, "otg-adb.sh"), otgAdbScript);
+
             String openScript = "#!/bin/sh\n"
                     + "TARGET=\"$1\"\n"
                     + "TOKEN=$(cat /storage/emulated/0/DEH/.shizuku-token 2>/dev/null)\n"
@@ -1057,8 +2497,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final int REQUEST_AUDIO_CAPTURE = 2002;
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQUEST_AUDIO_CAPTURE) {
+            boolean ok = com.deh.mobile.phone.PhoneAudio.onAuthResult(resultCode, data);
+            Toast.makeText(this, ok ? "内录授权已开启" : "内录授权失败", Toast.LENGTH_LONG).show();
+            super.onActivityResult(requestCode, resultCode, data);
+            return;
+        }
         if (requestCode == REQUEST_FILE) {
             Uri[] results = null;
             try {
@@ -1126,9 +2574,49 @@ public class MainActivity extends Activity {
         handleIntent(intent);
     }
 
+    private android.content.BroadcastReceiver usbReceiver;
+
+    private void registerUsbReceiver() {
+        if (usbReceiver != null) {
+            return;
+        }
+        usbReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(android.content.Context context, android.content.Intent intent) {
+                String action = intent == null ? "" : intent.getAction();
+                if (action == null) return;
+                if ("android.hardware.usb.action.USB_DEVICE_ATTACHED".equals(action)
+                        || "android.hardware.usb.action.USB_DEVICE_DETACHED".equals(action)) {
+                    if ("android.hardware.usb.action.USB_DEVICE_DETACHED".equals(action)) {
+                        // 必须放到后台线程：USB close 可能阻塞，主线程做会 ANR
+                        new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    com.deh.mobile.adb.AdbManager.get().shutdown();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }, "adb-detach").start();
+                    }
+                    diag("[OTG] " + action + " → " + OtgManager.summary(MainActivity.this).replace("\n", " | "));
+                    Toast.makeText(MainActivity.this, OtgManager.summary(MainActivity.this), Toast.LENGTH_LONG).show();
+                }
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction("android.hardware.usb.action.USB_DEVICE_ATTACHED");
+        filter.addAction("android.hardware.usb.action.USB_DEVICE_DETACHED");
+        try {
+            registerReceiver(usbReceiver, filter);
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        registerUsbReceiver();
         resumed = true;
         current = this;
         diag("onResume pending=" + pendingUrl);
@@ -1163,4 +2651,37 @@ public class MainActivity extends Activity {
         if (webView != null) webView.destroy();
         super.onDestroy();
     }
+
+    private void requestAudioCapture() {
+        try {
+            // AudioPlaybackCapture 底层是 AudioRecord，必须先有 RECORD_AUDIO
+            if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 2003);
+                Toast.makeText(this, "请允许录音权限（内录需要）", Toast.LENGTH_LONG).show();
+                return;
+            }
+            android.media.projection.MediaProjectionManager mgr =
+                    (android.media.projection.MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+            startActivityForResult(mgr.createScreenCaptureIntent(), REQUEST_AUDIO_CAPTURE);
+        } catch (Throwable t) {
+            Toast.makeText(this, "无法请求内录授权: " + t, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 把设置内容包进 ScrollView，防止底部按钮被裁掉。 */
+    private android.widget.ScrollView makeSettingsScroll(android.view.View content) {
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(content);
+        return sv;
+    }
+
+    /** 打开内置的对话导出工具安装页（本地 HTML） */
+    private void openChatExport() {
+        try {
+            startActivity(new android.content.Intent(this, DeepSeekWebActivity.class));
+        } catch (Throwable t) {
+            android.widget.Toast.makeText(this, "打开失败：" + t, android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
 }

@@ -1,0 +1,52 @@
+{
+  "name": "@local/dsh-plugin-packer",
+  "version": "1.0.1",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness 插件导入导出插件：把全部/部分插件打包成 ZIP，也可以从 ZIP 导入并自动备份。",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client/client.js"
+  },
+  "files": [
+    "lib",
+    "client",
+    "cordis.patch.yml",
+    "README.zh.md",
+    "install.sh",
+    "uninstall.sh",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "dsh": ">=0.1.0-rc.2",
+      "dshReleases": {
+        "0.2.0-rc.2": "compatible",
+        "0.2.1-rc.2": "compatible"
+      }
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/schemastery": "*"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.1.0-rc.2 <0.3.0"
+  }
+}

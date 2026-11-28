@@ -1,0 +1,14 @@
+# LiveShare 会话共享远控：挂载 fork 后的 host 与声明面
+- insert:
+    - id: liveshare-remote-viewer-declarations
+      name: '@local/dsh-liveshare-remote/viewer-declarations'
+    - id: liveshare-remote-host
+      name: '@local/dsh-liveshare-remote'
+      config:
+        ownerIdentityProvider: !!js process.env.LIVESHARE_OWNER_PROVIDER_ID
+        ownerIdentityTenant: !!js process.env.LIVESHARE_OWNER_TENANT_ID
+        ownerIdentitySubject: !!js process.env.LIVESHARE_OWNER_SUBJECT_ID
+        ownerIdentityDisplayName: !!js process.env.LIVESHARE_OWNER_DISPLAY_NAME
+        allowedSubjectIds: !!js (process.env.LIVESHARE_ALLOWED_SUBJECTS ?? '').split(',').map((value) => value.trim()).filter((value) => value !== '')
+        ownerStateFile: !!js process.env.LIVESHARE_OWNER_STATE_FILE
+        ownerCredentialFile: !!js process.env.LIVESHARE_OWNER_CREDENTIAL_FILE

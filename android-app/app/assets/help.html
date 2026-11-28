@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>使用说明 — DeepSeek Harness</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px 18px 60px;font:15px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;color:#e8eaed;background:#12151a}
+  h1{font-size:22px;margin:8px 0 4px;color:#fff}
+  h2{font-size:18px;margin:28px 0 10px;padding-bottom:8px;border-bottom:1px solid #2a2f38;color:#7cb3ff}
+  h3{font-size:15px;margin:18px 0 6px;color:#ffd479}
+  p,li{color:#c8ccd4}
+  code{background:#1e232b;padding:1px 5px;border-radius:4px;font-size:13px;color:#8fd3a8}
+  pre{background:#1a1f26;border:1px solid #2a2f38;padding:10px 12px;border-radius:8px;overflow-x:auto;font-size:12.5px;line-height:1.6;color:#a8d8b0}
+  table{width:100%;border-collapse:collapse;margin:10px 0;font-size:13.5px}
+  th,td{border:1px solid #2a2f38;padding:7px 9px;text-align:left;vertical-align:top}
+  th{background:#1b2028;color:#9db4d0;font-weight:600}
+  td{color:#c8ccd4}
+  .warn{background:#2a1f14;border-left:3px solid #ff9f43;padding:10px 12px;border-radius:6px;margin:12px 0}
+  .tip{background:#14261a;border-left:3px solid #4ade80;padding:10px 12px;border-radius:6px;margin:12px 0}
+  .danger{background:#2a1416;border-left:3px solid #f87171;padding:10px 12px;border-radius:6px;margin:12px 0}
+  a{color:#7cb3ff}
+  .toc{background:#1a1f26;border-radius:10px;padding:12px 16px;margin:12px 0 20px}
+  .toc a{display:block;padding:5px 0;text-decoration:none;border-bottom:1px solid #23282f}
+  .toc a:last-child{border-bottom:none}
+  .badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;background:#233;color:#8fc;margin-left:6px;vertical-align:middle}
+</style>
+</head>
+<body>
+
+<h1>DeepSeek Harness 使用说明</h1>
+<p style="color:#8a919e;font-size:13px">在手机上本地运行 DeepSeek Harness 的完整版</p>
+
+<div class="toc">
+  <a href="#start">① 快速上手</a>
+  <a href="#settings">② 设置项逐个说明</a>
+  <a href="#liveshare">③ 会话共享 LiveShare</a>
+  <a href="#phone">④ 手机能力（给 AI 用）</a>
+  <a href="#trouble">⑤ 故障排查</a>
+  <a href="#data">⑥ 数据在哪、怎么备份</a>
+</div>
+
+<h2 id="start">① 快速上手</h2>
+
+<h3>首次启动</h3>
+<ol>
+  <li><b>联网</b>：首次启动要从网上下载运行时（Node + Ubuntu 基础镜像 + DSH），约 200 MB。</li>
+  <li><b>授权 Shizuku</b>：设置里点「Shizuku 权限」——这是让 AI 能看屏幕、点击、录音的前提。</li>
+  <li><b>等 DSH 启动</b>：首次约 2~5 分钟，之后每次约 1~2 分钟。界面显示「正在加载模型…」消失即就绪。</li>
+  <li><b>创建/选择工作区</b>：DSH 里的会话必须有工作区（对应手机上的一个文件夹）。</li>
+</ol>
+
+<div class="tip">
+  <b>怎么看是否就绪</b>：打开任意会话，底部输入框可输入且不显示「正在加载模型」即可。
+</div>
+
+<h3>日常启动流程</h3>
+<pre>打开 App
+  → 等「正在加载模型…」消失（不是白屏，是模型列表请求中）
+  → 选会话 → 开始用</pre>
+
+<div class="warn">
+  <b>启动慢是正常的</b>。proot 容器内要拉起 Node、加载全部插件，约 45~90 秒。日志里出现 <code>启动较慢（45 秒未检测到地址），继续等待…</code> 属正常现象。
+</div>
+
+<h2 id="settings">② 设置项逐个说明</h2>
+
+<h3>运行时相关</h3>
+<table>
+  <tr><th>按钮</th><th>作用</th><th>什么时候点</th></tr>
+  <tr><td>DSH 版本</td><td>查看当前安装的 DSH 版本号</td><td>怀疑版本不对时</td></tr>
+  <tr><td>重置运行时</td><td><b>删除</b> proot 环境并重新初始化</td><td>DSH 彻底起不来、且重置缓存无效时。<b>会丢配置</b>，但会话数据在 <code>/root/.dsh</code> 里通常保留</td></tr>
+  <tr><td>退出</td><td>停止 DSH 进程并退出 App</td><td>正常关机流程</td></tr>
+</table>
+
+<h3>WebView / 显示相关</h3>
+<table>
+  <tr><th>按钮</th><th>作用</th><th>什么时候点</th></tr>
+  <tr><td><b>清除 WebView 缓存</b></td><td>清掉前端 bundle 缓存</td><td><b>改过插件后必点</b>，否则前端仍跑旧代码</td></tr>
+  <tr><td>下载兼容前端</td><td>下载适配老内核的 WebView 补丁</td><td>界面错乱、按钮点不动时</td></tr>
+  <tr><td>反馈不兼容 WebView</td><td>跳转到 GitHub 提 issue</td><td>遇到兼容性问题时</td></tr>
+</table>
+
+<div class="danger">
+  <b>「清除 WebView 缓存」是最常用的按钮</b>。只要你更新过插件、或界面行为跟预期不符，第一件事就是点它。
+</div>
+
+<h3>存储相关</h3>
+<table>
+  <tr><th>按钮</th><th>作用</th></tr>
+  <tr><td>存储分析（DSH 数据）</td><td>显示会话、插件、缓存各占多少空间</td></tr>
+  <tr><td>会话清理</td><td><b>删除</b> DSH 会话（可按大小排序挑着删）</td></tr>
+</table>
+
+<h3>权限相关</h3>
+<table>
+  <tr><th>按钮</th><th>作用</th><th>不授权会怎样</th></tr>
+  <tr><td><b>Shizuku 权限</b></td><td>让 AI 能截屏、点击、录音、执行 shell</td><td>AI 只能读写文件，不能"看/动"手机</td></tr>
+  <tr><td>Dhizuku 权限</td><td>设备所有者级权限（更高）</td><td>部分系统级操作不可用</td></tr>
+  <tr><td>开启内录授权（一次）</td><td>授权系统内录（录 App 声音，不用麦克风）</td><td>AI 听不到手机播放的声音</td></tr>
+  <tr><td>内录 3 秒测试</td><td>验证内录是否工作</td><td>—</td></tr>
+</table>
+
+<h3>功能相关</h3>
+<table>
+  <tr><th>按钮</th><th>作用</th></tr>
+  <tr><td>OTG ADB（调试其他手机）</td><td>通过 OTG 线用 ADB 控制另一台手机</td></tr>
+  <tr><td>工作区</td><td>查看/切换当前工作区路径</td></tr>
+  <tr><td>会话共享 LiveShare</td><td>开启会话实时共享（见下一节）</td></tr>
+  <tr><td>对话导出</td><td>内置 DeepSeek 网页，多选对话导出成 ZIP</td></tr>
+  <tr><td>本机地址</td><td>显示 DSH 的访问地址（<code>http://127.0.0.1:38600/?token=…</code>）</td></tr>
+</table>
+
+<h2 id="liveshare">③ 会话共享 LiveShare</h2>
+
+<p>让另一台设备<b>实时看到</b>你的 DSH 会话，还能双向对话。<b>这不是远控</b>——只共享一个会话的内容，不镜像屏幕。</p>
+
+<h3>开启分享</h3>
+<ol>
+  <li>打开会话 → 点顶部 <b>分享</b>（↗）</li>
+  <li>选 <b>LiveShare</b></li>
+  <li>复制链接，形如 <code>http://172.19.211.144:38700/?shareId=v7M5UA7LWUww</code></li>
+</ol>
+
+<h3>对方怎么打开</h3>
+<table>
+  <tr><th>对方设备</th><th>用哪个 URL</th><th>能力</th></tr>
+  <tr><td>安卓 8+ / 现代浏览器</td><td><code>http://&lt;IP&gt;:38700/?shareId=xxx</code></td><td>完整界面，能对话</td></tr>
+  <tr><td><b>安卓 5.1.1 及更老</b></td><td><code>http://&lt;IP&gt;:38700/viewer?shareId=xxx</code></td><td>轻量 viewer，<b>只能看</b></td></tr>
+</table>
+
+<div class="warn">
+  <b>为什么分两条</b>：完整界面依赖 <code>AbortSignal.any</code>、<code>crypto.randomUUID</code>、<code>structuredClone</code> 这些 API 和 ES2017 语法。老设备（WebView 43 以下）连语法都不支持，补丁救不了，只能用纯 ES5 的轻量 viewer。
+</div>
+
+<h3>权限</h3>
+<table>
+  <tr><th>权限</th><th>效果</th></tr>
+  <tr><td>只读（默认）</td><td>对端只能看</td></tr>
+  <tr><td>可写</td><td>对端能发消息，Agent 会回复</td></tr>
+</table>
+
+<p>日志里出现 <code>access denied (liveshare/read-only)</code> = 对端尝试了只读以外的操作。</p>
+
+<h2 id="phone">④ 手机能力（给 AI 用）</h2>
+
+<p>这些能力通过 <code>/storage/emulated/0/DEH/phone-tools.sh</code> 提供给 AI，<b>需要 Shizuku 授权</b>。</p>
+
+<table>
+  <tr><th>命令</th><th>作用</th></tr>
+  <tr><td><code>shot</code></td><td>截屏</td></tr>
+  <tr><td><code>see N [fps]</code></td><td>连续 N 秒抓屏，只保留画面变化的帧</td></tr>
+  <tr><td><code>ui</code></td><td>读界面控件树（文本/坐标/可点击）</td></tr>
+  <tr><td><code>listen N</code></td><td>录 N 秒系统声音</td></tr>
+  <tr><td><code>asr N</code></td><td>录 N 秒并离线转写成中文</td></tr>
+  <tr><td><code>asrlive N</code></td><td>实时增量转写</td></tr>
+  <tr><td><code>observe N</code></td><td>一次拿「音频 + 画面 + UI 树」</td></tr>
+  <tr><td><code>click "文本"</code> / <code>click X Y</code></td><td>按文本或坐标点击</td></tr>
+  <tr><td><code>type "文本"</code></td><td>输入（仅 ASCII）</td></tr>
+  <tr><td><code>ime text "中文"</code></td><td>广播输入中文（内置输入法）</td></tr>
+  <tr><td><code>swipe x1 y1 x2 y2 [ms]</code></td><td>滑动</td></tr>
+  <tr><td><code>usage [小时]</code></td><td>App 使用时长排行</td></tr>
+  <tr><td><code>shell "cmd"</code></td><td>执行任意 shell 命令</td></tr>
+</table>
+
+<p>完整手册在 <code>/storage/emulated/0/DEH/PHONE-MANUAL.md</code>。</p>
+
+<h2 id="trouble">⑤ 故障排查</h2>
+
+<table>
+  <tr><th>现象</th><th>原因</th><th>解决</th></tr>
+  <tr><td>界面白屏</td><td>WebView 内核太老，或前端 bundle 坏了</td><td>先点「清除 WebView 缓存」；再试「下载兼容前端」</td></tr>
+  <tr><td>按钮点不动 / 菜单不弹</td><td>老内核缺 API</td><td>「下载兼容前端」</td></tr>
+  <tr><td>改过插件但界面没变</td><td>WebView 缓存了旧 bundle</td><td><b>「清除 WebView 缓存」+ 重启 App</b></td></tr>
+  <tr><td>发消息没反应</td><td>模型列表没加载完</td><td>等「正在加载模型…」消失；检查网络</td></tr>
+  <tr><td>提示「Unknown agent preset」</td><td>会话 header 里记了一个不存在的模式</td><td>把该会话的 <code>agentPreset</code> 改成 <code>standard</code></td></tr>
+  <tr><td>DSH 起不来</td><td>proot 环境损坏</td><td>先「重置运行时」；还不行就重装 App（数据在 <code>/root/.dsh</code> 通常保留）</td></tr>
+  <tr><td>AI 说「没有截屏权限」</td><td>Shizuku 未授权或已失效</td><td>重开 Shizuku → 回 App 点「Shizuku 权限」</td></tr>
+  <tr><td>AI 听不到声音</td><td>内录未授权</td><td>「开启内录授权」→「内录 3 秒测试」</td></tr>
+  <tr><td>LiveShare 对端白屏</td><td>用错 URL</td><td>老设备换 <code>/viewer?shareId=</code></td></tr>
+</table>
+
+<div class="tip">
+  <b>万能重启三件套</b>：① 设置里「清除 WebView 缓存」→ ② 完全退出 App → ③ 重新打开。
+  90% 的"改了没生效"都是这个原因。
+</div>
+
+<h2 id="data">⑥ 数据在哪、怎么备份</h2>
+
+<table>
+  <tr><th>数据</th><th>位置</th></tr>
+  <tr><td>会话记录</td><td><code>/root/.dsh/sessions/</code>（proot 内）</td></tr>
+  <tr><td>工作区列表</td><td><code>/root/.dsh/storages/workspace.json</code></td></tr>
+  <tr><td>插件与配置</td><td><code>/root/.dsh/profiles/web/</code></td></tr>
+  <tr><td>API Key</td><td><code>/root/.dsh/llm-*</code></td></tr>
+</table>
+
+<div class="danger">
+  <b>卸载 App 会删除 <code>/data/data/com.deh.mobile/files/dsh/</code>（含 proot 环境）。</b>
+  会话数据在 <code>/root/.dsh</code>（proot 映射到该目录），卸载即丢失。
+  <b>重要会话请定期导出</b>：用「会话清理」旁边的导出功能，或装 sync 插件同步到电脑。
+</div>
+
+<p style="margin-top:40px;color:#5a6270;font-size:12px">DeepSeek Harness 安卓版 · 帮助文档 v1</p>
+
+</body>
+</html>
