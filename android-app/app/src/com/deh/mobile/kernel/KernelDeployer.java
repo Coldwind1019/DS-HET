@@ -37,7 +37,7 @@ public final class KernelDeployer {
 
     /** 之后改为 Releases 附件也行；放仓库里方便多源加速。 */
     public static final String DEFAULT_MANIFEST =
-            "https://raw.githubusercontent.com/Coldwind1019/DeepSeek-Harness-Mobile/main/kernel/manifest.json";
+            "https://raw.githubusercontent.com/Coldwind1019/DS-HET/main/kernel/manifest.json";
 
     private final Context ctx;
 

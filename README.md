@@ -129,7 +129,7 @@ build-essential / python3 / git（手机内构建环境）。
 
 ## English
 
-**DeepSeek Harness Mobile** — run DeepSeek Harness entirely on your Android phone.
+**DS-HET (DeepSeek Harness Embodied Terminal)** — run DeepSeek Harness entirely on your Android phone.
 
 - Bundled proot Ubuntu container + Node.js, runs `dsh web` locally
 - WebView frontend connected to `127.0.0.1`

@@ -257,7 +257,7 @@ public class MainActivity extends Activity {
                     + "### 最近 JS 错误\n" + errs + "\n"
                     + "（提交后维护者会统一适配该 WebView 版本）\n";
             String title = "[WebView 不兼容] " + (pkg.isEmpty() ? "unknown" : pkg) + " " + ver;
-            String url = "https://github.com/Coldwind1019/DeepSeek-Harness-Mobile/issues/new"
+            String url = "https://github.com/Coldwind1019/DS-HET/issues/new"
                     + "?title=" + java.net.URLEncoder.encode(title, "UTF-8")
                     + "&body=" + java.net.URLEncoder.encode(body, "UTF-8")
                     + "&labels=webview-compat";

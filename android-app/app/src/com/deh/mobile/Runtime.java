@@ -326,9 +326,9 @@ public final class Runtime {
             com.deh.mobile.JsCompat.Profile p = com.deh.mobile.JsCompat.PROFILE;
             String target = (p != null && p.needsEs2015()) ? "es2015" : "es2017";
             String[] sources = new String[] {
-                    "https://github.com/Coldwind1019/DeepSeek-Harness-Mobile/releases/download/v3.0-stable/webpatch-" + target + ".tgz",
-                    "https://cdn.jsdelivr.net/gh/Coldwind1019/DeepSeek-Harness-Mobile@main/webpatch-" + target + ".tgz",
-                    "https://raw.githubusercontent.com/Coldwind1019/DeepSeek-Harness-Mobile/main/webpatch-" + target + ".tgz"
+                    "https://github.com/Coldwind1019/DS-HET/releases/download/v3.0-stable/webpatch-" + target + ".tgz",
+                    "https://cdn.jsdelivr.net/gh/Coldwind1019/DS-HET@main/webpatch-" + target + ".tgz",
+                    "https://raw.githubusercontent.com/Coldwind1019/DS-HET/main/webpatch-" + target + ".tgz"
             };
             boolean ok = false;
             for (String url : sources) {
