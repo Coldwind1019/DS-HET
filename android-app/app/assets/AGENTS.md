@@ -80,6 +80,15 @@ bash /storage/emulated/0/DEH/docs/bin/browse.sh eval "document.title"
 bash /storage/emulated/0/DEH/docs/bin/browse.sh net
 ```
 
+> **UA 切换与前台展示（v3.0 新增）**
+> ```bash
+> bash /storage/emulated/0/DEH/docs/bin/browse.sh ua desktop        # 切桌面 UA（微信网页版等只认电脑端的站）
+> bash /storage/emulated/0/DEH/docs/bin/browse.sh open "https://wx.qq.com" desktop   # 打开时顺带切 UA
+> bash /storage/emulated/0/DEH/docs/bin/browse.sh ua mobile         # 切回手机 UA（默认）
+> bash /storage/emulated/0/DEH/docs/bin/browse.sh ui                # 把浏览器调到前台，让用户看到 AI 在浏览什么
+> ```
+> UA 会记住（重启后保持）。`ui` 展示页可以边看边操作，`observe` 拿到的句柄对同一个 WebView 生效。
+
 流程：`open` → `observe` 拿句柄 → `click`/`fill` 操作 → 再 `observe` 确认。细节见 `docs/AI-BROWSER.md`。
 
 ## LocalBridge 端点（bridge.sh）

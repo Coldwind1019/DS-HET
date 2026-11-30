@@ -9,19 +9,28 @@ case "$1" in
     cat <<'TXT'
 用法: browse.sh <命令> [参数]
 
-  open <url> [ua]         在隐藏 WebView 打开页面（ua: desktop 可开微信网页版等只认电脑端的站）
-  ua <mode|字符串>        切换 UA：mobile|desktop|<自定义 UA>，会记住并 reload
-  stat                    当前页面状态（url/title/busy）
-  observe                 读取页面语义句柄 [e1..eN] + 文本
-  click <eN>              点击句柄
-  fill <eN> "文本"        填入输入框
-  text <eN>               读取该元素文本
-  scroll <eN>             滚动到该元素
-  submit <eN>             提交
-  eval "js"               在页面执行 JS
-  net                     查看网络请求记录（清空: net clear）
-  back | reload           后退 / 重载
-  ui                      UI 树（备用）
+  open <url> [ua]          在隐藏 WebView 打开页面（ua: desktop 可开微信网页版等只认电脑端的站）
+  ua <mode>                切换 UA：mobile|desktop|<自定义 UA>，会记住并 reload
+  ui                       把浏览器调到前台展示（用户能看到 AI 在浏览什么）
+  stat                     当前页面状态（url/title/busy）
+  observe                  读取页面语义句柄 [e1..eN] + 文本
+  click <eN>               点击句柄
+  fill <eN> "文本"          填入输入框
+  text <eN>                读取该元素文本
+  scroll <eN>              滚动到该元素
+  submit <eN>              提交
+  eval "js"                在页面执行 JS
+  net [clear]              查看/清空网络请求记录
+  back | reload            后退 / 重载
+  ui-tree                  UI 树（备用）
+
+示例（可直接复制）:
+  browse.sh ua desktop
+  browse.sh open "https://wx.qq.com" desktop
+  browse.sh ui
+  browse.sh observe
+  browse.sh click e5
+  browse.sh ua mobile
 TXT
     ;;
   open)    if [ -n "$3" ]; then curl -s "$B/browse/open?token=$TOKEN&url=$(ENC "$2")&ua=$(ENC "$3")"; else curl -s "$B/browse/open?token=$TOKEN&url=$(ENC "$2")"; fi;;

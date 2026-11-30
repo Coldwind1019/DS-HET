@@ -7,11 +7,25 @@ ENC() { printf '%s' "$1" | python3 -c 'import sys,urllib.parse;print(urllib.pars
 case "$1" in
   ""|help)
     cat <<'TXT'
-用法: shizuku.sh status            查看 Shizuku 授权状态
-      shizuku.sh "命令"            以 shell 权限执行（am/pm/settings/pm install…）
+Shizuku（shell 权限）封装：状态 + 执行任意 shell 命令
 
-说明：Shizuku 给的是 shell 用户权限（比 App 高、比 root 低）。
-      phone-tools.sh 的 click/type/swipe/shell 也是走这条链路。
+用法:
+  shizuku.sh status                 查看 Shizuku 授权状态
+  shizuku.sh "命令"                 以 shell 权限执行
+
+权限说明:
+  Shizuku = shell 用户权限（uid=2000）：比普通 App 高、比 root 低
+  phone-tools.sh 的 click/type/swipe/shell、otg-adb.sh 都走这条链路
+
+常用示例（可直接复制）:
+  shizuku.sh status
+  shizuku.sh "am start -n com.tencent.mm/.ui.LauncherUI"
+  shizuku.sh "pm list packages | grep -i chrome"
+  shizuku.sh "settings get global airplane_mode_on"
+  shizuku.sh "dumpsys activity activities | grep mResumedActivity"
+  shizuku.sh "pm install -r /data/local/tmp/app.apk"
+
+被拒时: 先看 shizuku.sh status；装系统应用/改系统设置用 dhizuku.sh
 TXT
     ;;
   status) curl -s "$B/status?token=$TOKEN";;

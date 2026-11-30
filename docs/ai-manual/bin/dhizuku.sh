@@ -7,11 +7,23 @@ ENC() { printf '%s' "$1" | python3 -c 'import sys,urllib.parse;print(urllib.pars
 case "$1" in
   ""|help)
     cat <<'TXT'
-用法: dhizuku.sh status            查看 Dhizuku 状态与设备所有者信息
-      dhizuku.sh "命令"            以 Dhizuku 权限执行
+Dhizuku（DeviceOwner 系统级）封装：状态 + 执行需要系统权限的命令
 
-说明：Dhizuku 走 DeviceOwner/系统级 API，比 Shizuku 权限更高，
-      部分「无障碍被拒」的 App、系统设置、包管理只能用这条。
+用法:
+  dhizuku.sh status                 查看 Dhizuku 状态与设备所有者信息
+  dhizuku.sh "命令"                 以 Dhizuku 权限执行
+
+与 Shizuku 的区别:
+  Shizuku = shell 权限（uid 2000），一般够用就先用它
+  Dhizuku = DeviceOwner：改系统设置、禁用/卸载系统应用、Shizuku 被拒时用
+
+常用示例（可直接复制）:
+  dhizuku.sh status
+  dhizuku.sh "settings get global airplane_mode_on"
+  dhizuku.sh "pm disable-user com.example.bloat"
+  dhizuku.sh "settings put global stay_on_while_plugged_in 3"
+
+排障: docs/06-shizuku-dhizuku.md
 TXT
     ;;
   status) curl -s "$B/dhizuku?token=$TOKEN";;
