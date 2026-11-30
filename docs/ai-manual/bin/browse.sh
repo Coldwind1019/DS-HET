@@ -9,7 +9,8 @@ case "$1" in
     cat <<'TXT'
 用法: browse.sh <命令> [参数]
 
-  open <url>              在隐藏 WebView 打开页面
+  open <url> [ua]         在隐藏 WebView 打开页面（ua: desktop 可开微信网页版等只认电脑端的站）
+  ua <mode|字符串>        切换 UA：mobile|desktop|<自定义 UA>，会记住并 reload
   stat                    当前页面状态（url/title/busy）
   observe                 读取页面语义句柄 [e1..eN] + 文本
   click <eN>              点击句柄
@@ -23,7 +24,8 @@ case "$1" in
   ui                      UI 树（备用）
 TXT
     ;;
-  open)    curl -s "$B/browse/open?token=$TOKEN&url=$(ENC "$2")";;
+  open)    if [ -n "$3" ]; then curl -s "$B/browse/open?token=$TOKEN&url=$(ENC "$2")&ua=$(ENC "$3")"; else curl -s "$B/browse/open?token=$TOKEN&url=$(ENC "$2")"; fi;;
+  ua)      curl -s "$B/browse/ua?token=$TOKEN&mode=$(ENC "$2")";;
   stat)    curl -s "$B/browse/stat?token=$TOKEN";;
   observe) curl -s "$B/browse/observe?token=$TOKEN";;
   click)   curl -s "$B/browse/act?token=$TOKEN&ref=$2&action=click";;

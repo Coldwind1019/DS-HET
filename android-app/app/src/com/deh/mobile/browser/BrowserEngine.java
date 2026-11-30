@@ -54,6 +54,43 @@ public final class BrowserEngine {
     private static volatile String currentTitle = "";
     private static volatile int busy;
     private static String bridgeJs;
+    /** 原始（去 wv 的）手机 UA；desktop 模式下换 Windows Chrome UA。 */
+    private static volatile String baseUa = "";
+    private static final String UA_DESKTOP =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+    /** 设置 UA 模式：mobile（默认）| desktop | 任意自定义 UA 字符串。会持久化。 */
+    public static void applyUa(WebView w, String mode) {
+        if (w == null || mode == null || mode.isEmpty() || "mobile".equals(mode)) return;
+        String ua = "desktop".equals(mode) ? UA_DESKTOP : mode;
+        try {
+            w.getSettings().setUserAgentString(ua);
+            log("UA -> " + ("desktop".equals(mode) ? "desktop" : ua.substring(0, Math.min(48, ua.length()))));
+        } catch (Throwable t) {
+            log("UA set failed: " + t);
+        }
+    }
+
+    /** 切换并记住 UA；同时应用到已创建的 WebView（reload 后生效）。 */
+    public static String setUa(String mode) {
+        if (mode == null || mode.isEmpty()) return "{\"ok\":false,\"error\":\"mode required: mobile|desktop|<ua>\"}";
+        try {
+            if (activity != null) {
+                activity.getSharedPreferences("deh", 0).edit().putString("browse_ua", mode).commit();
+            }
+        } catch (Throwable ignored) {
+        }
+        final String m = mode;
+        runMain(new Runnable() {
+            @Override public void run() {
+                applyUa(web, m);
+                if (web != null) {
+                    web.reload();
+                }
+            }
+        });
+        return "{\"ok\":true,\"mode\":" + q("desktop".equals(m) ? "desktop" : m) + "}";
+    }
 
     private BrowserEngine() {
     }
@@ -72,7 +109,14 @@ public final class BrowserEngine {
                     s.setMediaPlaybackRequiresUserGesture(false);
                     s.setJavaScriptCanOpenWindowsAutomatically(true);
                     s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                    s.setUserAgentString(s.getUserAgentString().replace("; wv", ""));
+                    baseUa = s.getUserAgentString().replace("; wv", "");
+                    s.setUserAgentString(baseUa);
+                    // 恢复上次选择的 UA（desktop 可打开只认电脑端的网站，如微信网页版）
+                    try {
+                        String saved = act.getSharedPreferences("deh", 0).getString("browse_ua", null);
+                        if (saved != null && !saved.isEmpty()) applyUa(w, saved);
+                    } catch (Throwable ignored) {
+                    }
                     w.setBackgroundColor(Color.WHITE);
                     w.setAlpha(0.01f);
                     w.setWebViewClient(new WebViewClient() {
@@ -260,7 +304,12 @@ public final class BrowserEngine {
             return "{\"ok\":false,\"error\":\"engine not ready\"}";
         }
         if ("stat".equals(path)) return stat();
-        if ("open".equals(path)) return open(p.get("url"));
+        if ("ua".equals(path)) return setUa(p.get("mode"));
+        if ("open".equals(path)) {
+            // /browse/open?url=...&ua=desktop  先切 UA 再打开（微信网页版这类只认桌面端的站点用）
+            if (p.get("ua") != null && !p.get("ua").isEmpty()) setUa(p.get("ua"));
+            return open(p.get("url"));
+        }
         if ("observe".equals(path)) return observe();
         if ("act".equals(path)) return act(p.get("ref"), p.get("action"), p.get("value"));
         if ("eval".equals(path)) return eval(p.get("js"));
