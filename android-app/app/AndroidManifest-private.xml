@@ -87,7 +87,7 @@
             </intent-filter>
         </activity>
         <activity android:name=".browser.BrowserActivity"
-            android:exported="false"
+            android:exported="true"
             android:label="AI 浏览器" />
         <provider
             android:name=".DshDocumentsProvider"
